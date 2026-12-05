@@ -13,6 +13,9 @@
 #   ./colab.sh monitor --lang pl       live view in a second terminal (Ctrl-C to stop)
 #   ./colab.sh status --lang pl        one-shot session/GPU/CPU/usage snapshot
 #   ./colab.sh stop --lang pl          stop the Colab session (stop burning compute units)
+#   ./colab.sh samples --lang pl       synthesize a <stem>.wav listening sample for
+#                                      every <stem>.onnx in ../PIPER (same stem as
+#                                      the .ckpt/.onnx pair; done after each run too)
 #
 # The run output is tee'd to logs/train-<date>.log; `monitor` tails the newest
 # one. Runs are resume-safe: re-run the same command after an interruption.
@@ -23,19 +26,22 @@ PROJ_LANG="${PROJ_LANG:-pl}"                   # pl|en (named PROJ_LANG: LANG is
 GPU="${GPU-T4}"                                # T4|L4|G4|A100|H100 (empty = provider default)
 LOG_DIR="${LOG_DIR:-logs}"                     # run logs (tailed by `monitor`)
 MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"     # seconds between monitor samples
+PIPER_DIR="${PIPER_DIR:-../PIPER}"             # checkpoint home (Training.py's --piper-dir)
 
 # ── pre-parse: --lang / --gpu / --session may appear anywhere ─────────────────
-CMD=""                                         # run (default) | monitor | status | stop | logs | help
+CMD=""                                         # run (default) | monitor | status | stop | logs | samples | help
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    run|monitor|status|stop|logs|help) [ -n "$CMD" ] && ARGS+=("$1") || CMD="$1"; shift ;;
+    run|monitor|status|stop|logs|samples|help) [ -n "$CMD" ] && ARGS+=("$1") || CMD="$1"; shift ;;
     --lang)     PROJ_LANG="$2"; shift 2 ;;
     --lang=*)   PROJ_LANG="${1#*=}"; shift ;;
     --gpu)      GPU="$2"; shift 2 ;;
     --gpu=*)    GPU="${1#*=}"; shift ;;
     --session)  SESSION_OPT="$2"; shift 2 ;;
     --session=*) SESSION_OPT="${1#*=}"; shift ;;
+    --piper-dir)   PIPER_DIR="$2"; shift 2 ;;
+    --piper-dir=*) PIPER_DIR="${1#*=}"; shift ;;
     --)         ARGS+=("$@"); break ;;
     *)          ARGS+=("$1"); shift ;;
   esac
@@ -49,7 +55,7 @@ TRAINING="Training.py"
 cd "$(dirname "$0")" || exit 2
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   cat <<EOF
 
 Commands:
@@ -58,6 +64,10 @@ Commands:
   monitor   live loop: GPU/CPU on the VM, session state, CU balance, log tail
   status    one-shot snapshot of the same (no interactive SSH)
   logs      tail -f the newest run log
+  samples   synthesize <stem>.wav listening samples next to every <stem>.onnx
+            in $PIPER_DIR (same stem as the .ckpt/.onnx pair, e.g.
+            tomek_pl_1.ckpt/.onnx → tomek_pl_1.wav); also runs after each
+            successful round; missing/stale samples only — safe to re-run
   stop      stop the Colab session '$SESSION'
   help      this text
 
@@ -67,7 +77,8 @@ Run options (passed to Training.py — see: python3 Training.py --help):
   --init zero|N|PATH
                   starting checkpoint (default: resume state if a crashed run
                   left one, else tomek_<lang>_zero.ckpt); the output is always
-                  ../PIPER/tomek_<lang>_<max n + 1>.{ckpt,onnx}
+                  ../PIPER/tomek_<lang>_<max n + 1>.{ckpt,onnx} + a matching
+                  .wav listening sample
   --phase P       warmup|alignment|core_training|consolidation|fine_tuning|all
                   (default: all — the phases chain with sample-count-scaled
                   hyperparameters from create_phase_configs)
@@ -113,13 +124,23 @@ cmd_run() {
   local log="$LOG_DIR/train-$(date +%Y%m%d-%H%M%S).log"
   echo "[colab.sh] session: $SESSION · language: $PROJ_LANG · log: $log"
   echo "[colab.sh] monitor this run in a second terminal:  ./colab.sh monitor --lang $PROJ_LANG"
-  python3 -u "$TRAINING" --lang "$PROJ_LANG" ${GPU:+--gpu "$GPU"} "$@" 2>&1 | tee "$log"
+  local dry="" a
+  for a in "$@"; do [ "$a" = "--dry-run" ] && dry=1; done
+  python3 -u "$TRAINING" --lang "$PROJ_LANG" ${GPU:+--gpu "$GPU"} \
+    --piper-dir "$PIPER_DIR" "$@" 2>&1 | tee "$log"
   local rc=${PIPESTATUS[0]}
   if grep -qF 'Round already complete' "$log"; then
     printf '\n────────────────────────────────────────────────────────────────\n'
     printf '  NO-OP: the round output is already complete — nothing was trained\n'
     printf '  and no Colab session was started. Next round writes the next number.\n'
     printf '────────────────────────────────────────────────────────────────\n'
+  fi
+  # Listening samples for the checkpoint home — same stem as the .ckpt/.onnx
+  # pair (tomek_pl_1.ckpt/.onnx → tomek_pl_1.wav). Derived artifacts: a failure
+  # here never invalidates the trained round.
+  if [ "$rc" -eq 0 ] && [ -z "$dry" ]; then
+    cmd_samples \
+      || echo "colab.sh: WARNING: sample synthesis failed (the round output is fine) — retry: ./colab.sh samples --lang $PROJ_LANG"
   fi
   exit $rc
 }
@@ -171,6 +192,54 @@ cmd_logs() {
   tail -f "$log"
 }
 
+# ── listening samples ────────────────────────────────────────────────────────
+# For every <stem>.onnx in the checkpoint home synthesize <stem>.wav — the name
+# matches the .ckpt/.onnx pair (tomek_pl_1.ckpt/.onnx → tomek_pl_1.wav). The
+# texts below are deliberately FIXED across runs so successive rounds can be
+# A/B-compared by ear; override ad hoc with SAMPLE_TEXT=... .
+SAMPLE_TEXT_PL="Cześć, to jest próbka głosu Tomka. Zdanie to służy do porównywania kolejnych wersji modelu i sprawdzania, czy wymowa pozostaje wyraźna."
+SAMPLE_TEXT_EN="Hello, this is a voice sample from Tomek. This sentence is used to compare successive versions of the model and to check that the pronunciation stays clear."
+
+# A python that can import `piper` (the repo venv first, then the system one).
+synth_python() {
+  if [ -x .venv/bin/python3 ] && .venv/bin/python3 -c 'import piper' 2>/dev/null; then
+    echo ".venv/bin/python3"
+  elif python3 -c 'import piper' 2>/dev/null; then
+    echo "python3"
+  else
+    return 1
+  fi
+}
+
+cmd_samples() {
+  local dir="$PIPER_DIR" py text onnx stem wav out made=0 fresh=0
+  [ -d "$dir" ] || { echo "colab.sh: no checkpoint home at $dir" >&2; return 2; }
+  py=$(synth_python) || {
+    echo "colab.sh: no python with the 'piper' package — try: .venv/bin/pip install -e '.[train]'" >&2
+    return 2
+  }
+  if [ "$PROJ_LANG" = "en" ]; then text="$SAMPLE_TEXT_EN"; else text="$SAMPLE_TEXT_PL"; fi
+  text="${SAMPLE_TEXT:-$text}"
+  for onnx in "$dir"/tomek_*.onnx; do
+    [ -e "$onnx" ] || { echo "[samples] no ONNX models in $dir — nothing to synthesize"; return 0; }
+    stem="${onnx%.onnx}"; wav="$stem.wav"
+    if [ -f "$wav" ] && [ "$wav" -nt "$onnx" ]; then
+      echo "[samples] = ${wav##*/} — up to date"
+      fresh=$((fresh + 1))
+      continue
+    fi
+    echo "[samples] synthesizing ${wav##*/} from ${onnx##*/} ..."
+    if ! out=$("$py" synth.py --model "$onnx" --text "$text" --out-file "$wav" 2>&1); then
+      echo "colab.sh: synthesis failed for ${onnx##*/}:" >&2
+      echo "$out" | tail -5 >&2
+      return 1
+    fi
+    echo "[samples] ✓ ${wav##*/}  ($(stat -c %s "$wav" | numfmt --to=iec))"
+    made=$((made + 1))
+  done
+  echo "[samples] $made new, $fresh up to date — in $dir"
+}
+
 cmd_stop() {
   need_colab
   echo "[colab.sh] stopping session '$SESSION' ..."
@@ -182,6 +251,7 @@ case "$CMD" in
   monitor) cmd_monitor ;;
   status)  cmd_status ;;
   logs)    cmd_logs ;;
+  samples) cmd_samples ;;
   stop)    cmd_stop ;;
   help)    usage ;;
   *)       die "unknown command '$CMD' (see: ./colab.sh help)" ;;

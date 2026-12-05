@@ -11,7 +11,7 @@ A common workflow is:
 
 Files in this repository:
 
-- `colab.sh` — driver for one-command training rounds on a Colab GPU (run/monitor/status/stop/logs).
+- `colab.sh` — driver for one-command training rounds on a Colab GPU (run/monitor/status/stop/logs/samples).
 - `Training.py` — the training runner: local orchestration over SSH plus the remote worker (the notebook logic as a script).
 - `install_system_deps.sh` — install required Debian/Ubuntu system packages.
 - `bootstrap.sh` — bootstrap the repo and Python environment; optionally installs system packages, clones `piper1-gpl`, builds native extensions, and installs Python dependencies into a venv.
@@ -102,7 +102,10 @@ What one round does:
    fine_tuning; between phases `../PIPER/tomek_<lang>-latest.ckpt` + its state
    come home as crash insurance (the round re-attaches/resumes on re-run),
 4. downloads `../PIPER/tomek_<lang>_<n+1>.ckpt` (n = highest existing round)
-   and exports `../PIPER/tomek_<lang>_<n+1>.onnx` locally,
+   and exports `../PIPER/tomek_<lang>_<n+1>.onnx` locally, then synthesizes a
+   matching `../PIPER/tomek_<lang>_<n+1>.wav` listening sample (a fixed
+   sentence per language, so successive rounds can be A/B-compared by ear;
+   `./colab.sh samples` regenerates missing samples at any time),
 5. stops the session (`--keep` leaves it warm).
 
 Semantics, in order:
