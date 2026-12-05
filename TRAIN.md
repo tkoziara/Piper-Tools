@@ -4,6 +4,12 @@ This file documents the simplified training workflow implemented by `train.py` i
 workspace. It includes quick usage examples, tunable parameters, and practical
 instructions for small debug runs and full fine-tuning.
 
+> **Training on a Colab GPU:** for full training rounds the preferred entry point is
+> `./colab.sh --lang pl|en` — one command runs the whole round (deck → rented GPU →
+> `../PIPER/tomek_<lang>_<n+1>.{ckpt,onnx}`) using the logic of `Training_PL/EN.ipynb`.
+> See the "Training rounds on a Colab GPU" section of `README.md`. The commands below
+> cover local dataset preparation, debug training and export.
+
 Files you will use
 
 - `train.py` — the runner script (commands: `init`, `train`, `export`).

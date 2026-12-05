@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# colab.sh — Piper TTS training round on a rented Colab GPU.
+#
+# Thin driver around `python3 Training.py` (which ports the Training_PL/EN.ipynb
+# workflow and drives the Colab session over SSH via google-colab-cli), plus
+# live monitoring helpers for a second terminal (GPU/CPU on the VM, session
+# state, compute-unit balance, run log).
+#
+#   ./colab.sh --lang pl               full round: deck → train → tomek_pl_1.ckpt/.onnx
+#   ./colab.sh --lang en --init 3      continue from tomek_en_3.ckpt → tomek_en_4.ckpt
+#   ./colab.sh --lang pl --dry-run     show the derived plan, touch nothing
+#   ./colab.sh --lang pl --max-epochs 2   quick test round (few epochs)
+#   ./colab.sh monitor --lang pl       live view in a second terminal (Ctrl-C to stop)
+#   ./colab.sh status --lang pl        one-shot session/GPU/CPU/usage snapshot
+#   ./colab.sh stop --lang pl          stop the Colab session (stop burning compute units)
+#
+# The run output is tee'd to logs/train-<date>.log; `monitor` tails the newest
+# one. Runs are resume-safe: re-run the same command after an interruption.
+set -o pipefail
+
+# ── configuration (edit here, or override via environment/--lang) ─────────────
+PROJ_LANG="${PROJ_LANG:-pl}"                   # pl|en (named PROJ_LANG: LANG is the system locale)
+GPU="${GPU-T4}"                                # T4|L4|G4|A100|H100 (empty = provider default)
+LOG_DIR="${LOG_DIR:-logs}"                     # run logs (tailed by `monitor`)
+MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"     # seconds between monitor samples
+
+# ── pre-parse: --lang / --gpu / --session may appear anywhere ─────────────────
+CMD=""                                         # run (default) | monitor | status | stop | logs | help
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    run|monitor|status|stop|logs|help) [ -n "$CMD" ] && ARGS+=("$1") || CMD="$1"; shift ;;
+    --lang)     PROJ_LANG="$2"; shift 2 ;;
+    --lang=*)   PROJ_LANG="${1#*=}"; shift ;;
+    --gpu)      GPU="$2"; shift 2 ;;
+    --gpu=*)    GPU="${1#*=}"; shift ;;
+    --session)  SESSION_OPT="$2"; shift 2 ;;
+    --session=*) SESSION_OPT="${1#*=}"; shift ;;
+    --)         ARGS+=("$@"); break ;;
+    *)          ARGS+=("$1"); shift ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+CMD="${CMD:-run}"
+
+# Session name — mirrors Training.py's collabSessionName() exactly.
+SESSION="${SESSION_OPT:-piper-$PROJ_LANG}"
+TRAINING="Training.py"
+cd "$(dirname "$0")" || exit 2
+
+usage() {
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<EOF
+
+Commands:
+  run       one full training round on the Colab GPU [default; may be omitted:
+            ./colab.sh --lang pl --dry-run == ./colab.sh run --lang pl --dry-run]
+  monitor   live loop: GPU/CPU on the VM, session state, CU balance, log tail
+  status    one-shot snapshot of the same (no interactive SSH)
+  logs      tail -f the newest run log
+  stop      stop the Colab session '$SESSION'
+  help      this text
+
+Run options (passed to Training.py — see: python3 Training.py --help):
+  --lang L        pl|en (default: $PROJ_LANG) — drives the triplet library
+                  ../AAA/Tomek-<LANG>, the voice tomek_<lang> and ../PIPER
+  --init zero|N|PATH
+                  starting checkpoint (default: resume state if a crashed run
+                  left one, else tomek_<lang>_zero.ckpt); the output is always
+                  ../PIPER/tomek_<lang>_<max n + 1>.{ckpt,onnx}
+  --phase P       warmup|alignment|core_training|consolidation|fine_tuning|all
+                  (default: all — the phases chain with sample-count-scaled
+                  hyperparameters from create_phase_configs)
+  --max-epochs N  and the other training knobs (--batch-size, --learning-rate,
+                  --early-stop PATIENCE, ...) — explicit flags beat the presets
+  --gpu X         GPU type (default: $GPU)
+  --keep          leave the session warm after the run
+  --dry-run       print the derived plan and exit
+  -- ...          pass the rest verbatim to Training.py
+
+Configuration: edit the header of this script or override via environment,
+e.g.  GPU=L4 ./colab.sh --lang en  (the language is PROJ_LANG — LANG is the
+system locale and is not used).
+EOF
+}
+
+need_colab() {
+  command -v colab >/dev/null 2>&1 \
+    || die "the 'colab' CLI is not on PATH — install with: uv tool install google-colab-cli"
+}
+
+die() { echo "colab.sh: $*" >&2; exit 2; }
+
+latest_log() { ls -t "$LOG_DIR"/train-*.log 2>/dev/null | head -1; }
+
+# One-shot GPU/memory line (empty output = session unreachable).
+vm_gpu() {
+  colab ssh -s "$SESSION" -- \
+    'nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader' \
+    2>/dev/null | tr -d '\r' | head -1
+}
+
+# One-shot CPU line: load average + top process + memory.
+vm_cpu() {
+  colab ssh -s "$SESSION" -- \
+    'cut -d" " -f1-3 /proc/loadavg; ps aux --sort=-%cpu | sed -n "2p" | awk "{print \$3\"% \"\$11\" \"\$12}"; free -m | awk "/Mem:/ {print \$3\"/\"\$2\" MB\"}"' \
+    2>/dev/null | tr -d '\r' | awk '{printf "%s%s", (NR>1?" | ":""), $0}'
+}
+
+cmd_run() {
+  # The colab CLI check lives in Training.py — it is also the --dry-run path.
+  mkdir -p "$LOG_DIR"
+  local log="$LOG_DIR/train-$(date +%Y%m%d-%H%M%S).log"
+  echo "[colab.sh] session: $SESSION · language: $PROJ_LANG · log: $log"
+  echo "[colab.sh] monitor this run in a second terminal:  ./colab.sh monitor --lang $PROJ_LANG"
+  python3 -u "$TRAINING" --lang "$PROJ_LANG" ${GPU:+--gpu "$GPU"} "$@" 2>&1 | tee "$log"
+  local rc=${PIPESTATUS[0]}
+  if grep -qF 'Round already complete' "$log"; then
+    printf '\n────────────────────────────────────────────────────────────────\n'
+    printf '  NO-OP: the round output is already complete — nothing was trained\n'
+    printf '  and no Colab session was started. Next round writes the next number.\n'
+    printf '────────────────────────────────────────────────────────────────\n'
+  fi
+  exit $rc
+}
+
+cmd_monitor() {
+  need_colab
+  echo "[colab.sh] monitoring session '$SESSION' every ${MONITOR_INTERVAL}s — Ctrl-C to stop"
+  local i=0
+  while :; do
+    i=$((i + 1))
+    local gpu cpu state cu=""
+    gpu=$(vm_gpu)
+    state=$(colab status -s "$SESSION" 2>&1 | tr -d '\r' | sed 's/^\[colab\] //' | tail -1)
+    if [ -n "$gpu" ]; then
+      cpu=$(vm_cpu)
+    else
+      cpu="(no data)"
+    fi
+    # CU balance is a heavier API call — refresh every ~6th loop only.
+    if [ $((i % 6)) -eq 1 ]; then
+      cu=$(colab usage 2>&1 | grep -E 'Current balance|Usage rate' | awk '{printf "%s%s", (NR>1?" · ":""), $0}')
+    fi
+    printf '\n%s  GPU: %s | CPU: %s\n' "$(date +%H:%M:%S)" \
+      "${gpu:-(VM busy or unreachable — a running remote call holds the CLI SSH slot)}" "$cpu"
+    printf '  session: %s%s\n' "$state" "${cu:+ · $cu}"
+    local log; log=$(latest_log)
+    if [ -n "$log" ]; then
+      printf '  ── tail %s ──\n' "$log"
+      tail -5 "$log" | sed 's/^/  /'
+    fi
+    sleep "$MONITOR_INTERVAL"
+  done
+}
+
+cmd_status() {
+  need_colab
+  echo "── sessions ──"; colab sessions 2>&1 | tail -3
+  echo "── session '$SESSION' ──"; colab status -s "$SESSION" 2>&1 | sed 's/^\[colab\] //' | tail -3
+  echo "── VM ──"
+  local gpu; gpu=$(vm_gpu)
+  echo "GPU: ${gpu:-(session unreachable)}"
+  [ -n "$gpu" ] && echo "CPU: $(vm_cpu)"
+  echo "── account ──"; colab usage 2>&1 | tail -3
+}
+
+cmd_logs() {
+  local log; log=$(latest_log) || die "no logs in $LOG_DIR yet"
+  [ -n "$log" ] || die "no logs in $LOG_DIR yet"
+  tail -f "$log"
+}
+
+cmd_stop() {
+  need_colab
+  echo "[colab.sh] stopping session '$SESSION' ..."
+  colab stop -s "$SESSION" 2>&1 | sed 's/^/[colab] /'
+}
+
+case "$CMD" in
+  run)     cmd_run "$@" ;;
+  monitor) cmd_monitor ;;
+  status)  cmd_status ;;
+  logs)    cmd_logs ;;
+  stop)    cmd_stop ;;
+  help)    usage ;;
+  *)       die "unknown command '$CMD' (see: ./colab.sh help)" ;;
+esac
