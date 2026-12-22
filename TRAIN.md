@@ -65,6 +65,14 @@ You can also use the helper wrapper:
 python3 train.py export --checkpoint training_en/tts_output/checkpoint_latest.ckpt --output training_en/tomek-medium.onnx
 ```
 
+For a Colab round that was interrupted or failed to converge, the last synced
+phase checkpoint `../PIPER/tomek_<lang>-latest.ckpt` can still be exported and
+tested (it is not a converged model) with:
+
+```bash
+./colab.sh export-latest --lang pl
+```
+
 ## Targeted checkpoint selection
 
 When training without a local checkpoint, `train.py` can auto-fetch a base

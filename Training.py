@@ -80,6 +80,24 @@ NB_SHUFFLE = "strong"
 NB_SAMPLE_RATE = 22050
 
 ESPEAK_VOICE = {"pl": "pl", "en": "en-us"}
+SAMPLE_TEXT = {
+    "pl": "Cześć, to jest próbka głosu Tomka. Zdanie to służy do porównywania "
+          "kolejnych wersji modelu i sprawdzania, czy wymowa pozostaje wyraźna.",
+    "en": "Hello, this is a voice sample from Tomek. This sentence is used to "
+          "compare successive versions of the model and to check that the "
+          "pronunciation stays clear.",
+}
+
+# Routine dependency chatter that would otherwise drown the useful lines
+# (Lightning/PyTorch deprecation warnings, TensorFlow banner, numexpr info).
+NOISE_SUBSTRINGS = (
+    "lightning/pytorch/utilities/_pytree.py",
+    "isinstance(treespec, LeafSpec)",
+    "To enable the following instructions: AVX",
+    "rebuild TensorFlow with the appropriate compiler flags",
+    "return _VF.stft(",
+    "INFO:numexpr.utils:NumExpr defaulting",
+)
 
 
 class Fail(Exception):
@@ -124,16 +142,75 @@ def ensure_ssh_key() -> None:
         raise Fail("ssh-keygen failed — create an ed25519 key in ~/.ssh/ and re-run")
 
 
-def human_size(path: Path) -> str:
-    try:
-        n = float(path.stat().st_size)
-    except OSError:
-        return "?"
+def human_bytes(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
+
+
+def human_size(path: Path) -> str:
+    try:
+        return human_bytes(float(path.stat().st_size))
+    except OSError:
+        return "?"
+
+
+def fmt_duration(seconds: float) -> str:
+    s = int(seconds)
+    if s >= 3600:
+        return f"{s // 3600}h {(s % 3600) // 60:02d}m {s % 60:02d}s"
+    return f"{s // 60}m {s % 60:02d}s"
+
+
+def is_noise_line(line: str) -> bool:
+    return any(token in line for token in NOISE_SUBSTRINGS)
+
+
+def run_bash_stream(cmd: str) -> int:
+    """Run a shell command, streaming stdout+stderr line by line.
+
+    Known dependency noise is dropped and consecutive identical lines are
+    collapsed into one line with a repeat count, so polling or a repeated
+    log line never floods the terminal/log.
+    """
+    proc = subprocess.Popen(
+        ["bash", "-c", "set -o pipefail; " + cmd],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
+    )
+    last_line: str | None = None
+    repeat = 0
+
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.rstrip("\r\n")
+            if is_noise_line(line):
+                continue
+            if line == last_line:
+                repeat += 1
+                continue
+            if last_line is not None:
+                if repeat > 1:
+                    print(f"{last_line}  (×{repeat})", flush=True)
+                else:
+                    print(last_line, flush=True)
+            last_line = line
+            repeat = 1
+        if last_line is not None:
+            if repeat > 1:
+                print(f"{last_line}  (×{repeat})", flush=True)
+            else:
+                print(last_line, flush=True)
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+    return proc.wait()
 
 
 # ── Colab SSH plumbing (mirrors TrueHeartStudio's collabSsh/runBash) ─────────
@@ -286,11 +363,13 @@ def print_plan(args: argparse.Namespace, samples: Path, deck: Path, piper: Path,
     print(f"  phase preset    : {args.phase}"
           + (f"  · early-stop patience {args.early_stop}" if args.early_stop else ""))
     plan = phase_plan(args.lang, max(n_samples, 1), args.phase)
+    total_epochs = sum(override_applied(cfg, args)["MAX_EPOCHS"] for _, cfg in plan)
     for name, cfg in plan:
         c = override_applied(cfg, args)
         print(f"    {name:<15} epochs {c['MAX_EPOCHS']:>4}  batch {c['BATCH_SIZE']:>3}"
               f"  lr {c['LEARNING_RATE']:.1e}  lr_d {c['LEARNING_RATE_D']:.1e}"
               f"  decay {c['LR_DECAY']:.6f}/{c['LR_DECAY_D']:.6f}")
+    print(f"    {'total':<15} epochs {total_epochs:>4}  ({len(plan)} phase(s))")
     print("──────────────────────────────────────────────────────────────────\n")
 
 
@@ -354,7 +433,7 @@ class Remote:
             raise Fail(f"cannot reach the Colab session (ssh exit {code})")
         self.gpu = ""   # runtime exists (or always did) — silence "gpu ignored"
 
-    def rsync(self, src: str, dst: str, label: str = "") -> None:
+    def rsync(self, src: str, dst: str, label: str = "", quiet: bool = False) -> None:
         """Resumable transfer over the bridge (rsync --partial --append-verify).
 
         The bridge is flaky under load (WebSocket drops mid-stream) — rsync
@@ -364,13 +443,28 @@ class Remote:
         """
         base = rsync_e_cmd(self.colab_abs, self.session, self.gpu)
         for attempt in (1, 2, 3):
+            t0 = time.time()
             code, out, err = run_bash(
-                f"rsync -aL --partial --append-verify -e {shq(base)} {src} {dst}",
-                capture=True)
+                f"rsync -aL --partial --append-verify --info=stats2 "
+                f"-e {shq(base)} {src} {dst}", capture=True)
             if code == 0:
-                tail = [l for l in out.splitlines() if l.strip()][-2:]
-                print("\n".join("  " + l for l in tail) if tail else
-                      f"  [transfer] {label or src} — up to date")
+                if quiet:
+                    return
+                files_m = re.search(r"Number of regular files transferred:\s*([\d,]+)", out)
+                bytes_m = re.search(r"Total transferred file size:\s*([\d,]+)", out)
+                n_files = int(files_m.group(1).replace(",", "")) if files_m else None
+                n_bytes = int(bytes_m.group(1).replace(",", "")) if bytes_m else None
+                name = label or src
+                if n_bytes:
+                    extra = f"{n_files} file(s), {human_bytes(n_bytes)}" if n_files is not None \
+                        else human_bytes(n_bytes)
+                    print(f"  [transfer] {name} — {extra} in {fmt_duration(time.time() - t0)}")
+                elif n_files == 0 or bytes_m is not None:
+                    print(f"  [transfer] {name} — up to date")
+                else:
+                    tail = [l for l in out.splitlines() if l.strip()][-2:]
+                    print("\n".join("  " + l for l in tail) if tail else
+                          f"  [transfer] {name} — up to date")
                 return
             if attempt < 3:
                 print(f"[collab] transfer broke (rsync exit {code}) — resuming "
@@ -382,13 +476,13 @@ class Remote:
         print(f"[collab] uploading the bundle → {REMOTE_ROOT} (resumable) ...")
         self.rsync(f"{stage}/", f"root@colab:{REMOTE_ROOT}/", label="bundle upload")
 
-    def download(self, remote_rel: str, local: Path) -> bool:
+    def download(self, remote_rel: str, local: Path, quiet: bool = False) -> bool:
         """Stream a file out of the VM to `local` (staging + atomic rename)."""
         local.parent.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(dir=str(local.parent), prefix=f".{local.name}."))
         try:
             self.rsync(f"root@colab:{REMOTE_ROOT}/{remote_rel}", f"{tmp_dir}/",
-                       label=f"download {remote_rel}")
+                       label=f"download {remote_rel}", quiet=quiet)
             os.replace(tmp_dir / Path(remote_rel).name, local)
             return True
         finally:
@@ -413,7 +507,7 @@ def remote_train_cmd(args: argparse.Namespace, voice: str, publish: str) -> str:
         f" --out-dir out --publish {shq(publish)}"
         f" --phase {args.phase} --espeak-voice {ESPEAK_VOICE[args.lang]}"
         f" --cache-dir /content/piper_cache"
-        f" --resume-state state.json"
+        f" --resume-state out/state.json"
     )
     if args.no_ckpt_sync:
         cmd += " --no-ckpt-sync"
@@ -493,9 +587,11 @@ def run_round(args: argparse.Namespace) -> None:
     # ── Deck → stage → provision → upload → bootstrap → train ───────────────
     n_samples = build_deck(samples, deck, lang, voice)
     plan = phase_plan(lang, max(n_samples, 1), args.phase)
-    for name, cfg in plan:
-        c = override_applied(cfg, args)
+    plan_cfg = {name: override_applied(cfg, args) for name, cfg in plan}
+    for name, c in plan_cfg.items():
         print(f"[plan]   {name:<15} epochs {c['MAX_EPOCHS']:>4}  batch {c['BATCH_SIZE']:>3}")
+    print(f"[plan]   {'total':<15} epochs {sum(c['MAX_EPOCHS'] for c in plan_cfg.values()):>4}"
+          f"  ({len(plan_cfg)} phase(s))")
 
     stage = Path(tempfile.mkdtemp(prefix="piper-collab-"))
     remote = Remote(colab_bin, session, args.gpu)
@@ -517,13 +613,26 @@ def run_round(args: argparse.Namespace) -> None:
         remote.provision()
         remote.upload(stage)
 
+        # The remote worker persists its own state at out/state.json. Seed it
+        # from the uploaded crash-resume mirror, or clear a stale one so a
+        # fresh round always starts from the plan's first phase.
+        if resume_pair is not None:
+            code, out, err = remote.sh(
+                f"mkdir -p {shq(REMOTE_ROOT)}/out && "
+                f"cp {shq(REMOTE_ROOT)}/state.json {shq(REMOTE_ROOT)}/out/state.json")
+        else:
+            code, out, err = remote.sh(f"rm -f {shq(REMOTE_ROOT)}/out/state.json")
+        if code != 0:
+            raise Fail(f"cannot seed the remote resume state (exit {code}):\n{out}\n{err}")
+
         print("[collab] provisioning the VM — first run builds the piper stack (5-10 min) ...")
         code, out, err = remote.sh(f"python3 {shq(REMOTE_ROOT)}/Training.py --remote bootstrap")
         if code != 0:
             raise Fail(f"VM setup failed (exit {code}):\n{out}\n{err}")
-        for line in out.splitlines():
-            if "Python" in line or "PyTorch" in line or "CUDA" in line or "GPU" in line:
-                print("  " + line)
+        vm_info = [l.strip() for l in out.splitlines()
+                   if "Python" in l or "PyTorch" in l or "CUDA" in l or "GPU" in l]
+        if vm_info:
+            print("[collab] VM ready — " + " · ".join(vm_info))
 
         train_cmd = remote_train_cmd(args, voice, out_ckpt.name)
         print(f"\n[collab] training on the GPU — {args.phase} phase(s), output {out_ckpt.name}")
@@ -532,27 +641,52 @@ def run_round(args: argparse.Namespace) -> None:
                   f"({json.loads(latest_state.read_text()).get('phase', '?')} phase)")
 
         # ── One blocking SSH call per phase ─────────────────────────────────
-        # Each call trains at most one phase (the worker's state.json tracks
+        # Each call trains at most one phase (the worker's out/state.json tracks
         # the plan), streams the remote log while it runs, and the phase
         # checkpoint comes home between calls as crash insurance. A dropped
         # call never kills the trainer — the next call (or a re-run) attaches.
         plan_names = [name for name, _ in plan]
         started = time.time()
         calls = 0
+        # A fresh round (explicit --init or no resume pair) must ignore any
+        # stale local state mirror from an older run.
+        completed = local_completed(latest_state) if resume_pair is not None else set()
         for _ in range(len(plan_names) + 2):
-            done_all = set(plan_names) <= local_completed(latest_state)
+            done_all = set(plan_names) <= completed
             if done_all and remote.remote_mtime_size(f"out/{out_ckpt.name}") is not None:
                 if calls == 0:
                     print("[collab] the round is already finished on the VM — downloading only")
                 break
+            next_phase = next((p for p in plan_names if p not in completed), None)
+            if next_phase is not None:
+                idx = plan_names.index(next_phase) + 1
+                c = plan_cfg[next_phase]
+                print(f"[collab] ▶ phase {idx}/{len(plan_names)} {next_phase} — "
+                      f"{c['MAX_EPOCHS']} epochs, batch {c['BATCH_SIZE']}")
             calls += 1
             code = run_phase_call(remote, train_cmd)
             if code != 0:
                 raise Fail(f"remote training failed (exit {code}) — see the [remote] lines above "
                            f"(full log: {REMOTE_ROOT}/train.log on the VM)")
             sync_latest(remote, piper, voice)
+            now_completed = local_completed(latest_state)
+            newly = [p for p in plan_names if p in now_completed and p not in completed]
+            for p in newly:
+                idx = plan_names.index(p) + 1
+                print(f"[collab] ✓ phase {idx}/{len(plan_names)} {p} complete "
+                      f"({sum(1 for x in plan_names if x in now_completed)}/"
+                      f"{len(plan_names)}) · {fmt_duration(time.time() - started)} elapsed")
+            if now_completed == completed and not (set(plan_names) <= now_completed):
+                raise Fail(f"phase call finished without completing a phase "
+                           f"(completed: {sorted(completed)}; remaining: "
+                           f"{[p for p in plan_names if p not in completed]}) — "
+                           f"re-run: ./colab.sh --lang {lang}")
+            completed = now_completed
         else:
-            raise Fail("the round did not converge — re-run to resume")
+            remaining = [p for p in plan_names if p not in completed]
+            raise Fail(f"the round did not converge — completed: "
+                       f"{[p for p in plan_names if p in completed]}; remaining: {remaining} — "
+                       f"re-run to resume: ./colab.sh --lang {lang}")
 
         # ── Finalize: download the published ckpt, export ONNX ──────────────
         remote_name = f"out/{out_ckpt.name}"
@@ -560,7 +694,7 @@ def run_round(args: argparse.Namespace) -> None:
         if stamp is None:
             raise Fail(f"the run finished but {remote_name} is missing on the VM")
         print(f"[collab] ↓ {out_ckpt.name} ({stamp[1] / 1e6:.0f} MB)")
-        remote.download(remote_name, out_ckpt)
+        remote.download(remote_name, out_ckpt, quiet=True)
         if latest_ckpt.exists():
             latest_ckpt.unlink()
             latest_state.unlink(missing_ok=True)
@@ -569,7 +703,7 @@ def run_round(args: argparse.Namespace) -> None:
 
         elapsed = int(time.time() - started)
         print("\n  ══════════════════════════════════════════════════════════════")
-        print(f"  ✓ TRAINING ROUND COMPLETE ({elapsed // 60} min {elapsed % 60} s)")
+        print(f"  ✓ TRAINING ROUND COMPLETE ({fmt_duration(elapsed)})")
         print(f"    {out_ckpt.name}  ({human_size(out_ckpt)})")
         print(f"    {out_onnx.name}  ({human_size(out_onnx)})")
         print(f"    next round: ./colab.sh --lang {lang}   → {voice}_{out_n + 1}.ckpt")
@@ -579,20 +713,34 @@ def run_round(args: argparse.Namespace) -> None:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _needs_download(stamp: tuple[float, int], local: Path) -> bool:
+    """True when the remote (mtime, size) differs from the local file."""
+    if not local.exists():
+        return True
+    try:
+        st = local.stat()
+    except OSError:
+        return True
+    return st.st_size != stamp[1] or st.st_mtime < stamp[0] - 1
+
+
 def sync_latest(remote: "Remote", piper: Path, voice: str) -> None:
-    """Download the VM's running checkpoint snapshot (state.json + latest.ckpt)."""
+    """Mirror the VM's running state + checkpoint when they changed."""
     state = remote.remote_mtime_size("out/state.json")
-    if state is None:
-        return
-    remote.download("out/state.json", piper / f"{voice}-latest.state.json")
+    if state is not None:
+        local_state = piper / f"{voice}-latest.state.json"
+        if _needs_download(state, local_state):
+            remote.download("out/state.json", local_state, quiet=True)
     latest = remote.remote_mtime_size(f"out/{voice}-latest.ckpt")
     if latest is None:
         return
     local = piper / f"{voice}-latest.ckpt"
-    if local.exists() and local.stat().st_mtime >= latest[0]:
+    if not _needs_download(latest, local):
         return
     print(f"[collab] ↓ {voice}-latest.ckpt ({latest[1] / 1e6:.0f} MB) — phase checkpoint")
-    remote.download(f"out/{voice}-latest.ckpt", local)
+    t0 = time.time()
+    remote.download(f"out/{voice}-latest.ckpt", local, quiet=True)
+    print(f"  ↳ saved in {fmt_duration(time.time() - t0)}")
 
 
 def local_completed(state_path: Path) -> set[str]:
@@ -621,30 +769,49 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
         f"if {alive}; then\n"
         f"  echo '[collab] attaching to the running trainer'\n"
         f"else\n"
-        f"  rm -f {shq(r)}/train.exit {shq(r)}/train.pid\n"
-        f"  nohup bash -c {shq(f'{train_cmd} > {r}/train.log 2>&1; echo $? > {r}/train.exit')}"
+        f"  rm -f {shq(r)}/train.exit {shq(r)}/train.pid {shq(r)}/train.log.pos\n"
+        f"  : > {shq(r)}/train.log\n"
+        f"  nohup bash -c {shq(f'( {train_cmd} ) > {r}/train.log 2>&1; echo $? > {r}/train.exit')}"
         f" >/dev/null 2>&1 </dev/null &\n"
         f"  echo $! > {shq(r)}/train.pid\n"
         f"fi"
     )
+    # Stream only newly appended log lines (never re-print the last line every
+    # poll): a line-count offset survives SSH re-attaches across calls.
     waiter = (
-        f"sleep 2\n"
-        f"while [ ! -f {shq(r)}/train.exit ]; do\n"
-        f"  if ! kill -0 $(cat {shq(r)}/train.pid) 2>/dev/null; then\n"
+        f"LOG={shq(r)}/train.log\n"
+        f"POS={shq(r)}/train.log.pos\n"
+        f"shown=0\n"
+        f"if [ -f \"$POS\" ]; then shown=$(cat \"$POS\" 2>/dev/null || echo 0); fi\n"
+        f"emit() {{\n"
+        f"  total=$(wc -l < \"$LOG\" 2>/dev/null || echo 0)\n"
+        f"  total=$((total + 0))\n"
+        f"  if [ \"$total\" -gt \"$shown\" ]; then\n"
+        f"    sed -n \"$((shown + 1)),${{total}}p\" \"$LOG\" 2>/dev/null | sed 's/^/[vm] /'\n"
+        f"    shown=$total\n"
+        f"    echo \"$shown\" > \"$POS\"\n"
+        f"  fi\n"
+        f"}}\n"
+        f"while :; do\n"
+        f"  emit\n"
+        f"  if [ -f {shq(r)}/train.exit ]; then break; fi\n"
+        f"  if [ ! -f {shq(r)}/train.pid ] || ! kill -0 $(cat {shq(r)}/train.pid) 2>/dev/null; then\n"
+        f"    emit\n"
         f"    if [ ! -f {shq(r)}/train.exit ]; then\n"
         f"      echo '[vm] trainer exited without a status'; exit 1; fi\n"
-        f"    break; fi\n"
-        f"  tail -n 1 {shq(r)}/train.log 2>/dev/null | sed 's/^/[vm] /'\n"
-        f"  sleep 30\n"
+        f"    break\n"
+        f"  fi\n"
+        f"  sleep 3\n"
         f"done\n"
-        f"exit $(cat {shq(r)}/train.exit)"
+        f"emit\n"
+        f"exit $(cat {shq(r)}/train.exit 2>/dev/null || echo 1)"
     )
     # The bridge occasionally drops long-held calls (Broken pipe) — the
     # trainer keeps running, so re-attach and keep waiting instead of failing.
     # Only the bridge's own failure (ssh exit 255) is retried: any other code
     # is the trainer's verdict and must not restart the phase.
     for attempt in range(1, 4):
-        code, _, _ = remote.sh(f"{guard}\n{waiter}", capture=False)
+        code = run_bash_stream(remote.ssh(f"{guard}\n{waiter}"))
         if code != 255:
             return code
         print(f"[collab] the SSH call broke (exit {code}) — re-attaching "
@@ -895,6 +1062,8 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
         "--model.segment_size", str(segment_size),
         "--trainer.precision", precision,
         "--trainer.default_root_dir", str(data_root / "tts_output"),
+        "--trainer.enable_progress_bar", "false",
+        "--trainer.enable_model_summary", "false",
     ]
     if use_ckpt:
         cli_args += ["--ckpt_path", str(use_ckpt), "--weights_only", "true"]
@@ -905,27 +1074,105 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
     print("[remote] final CLI args:", cli_args)
 
     # The launcher replicates piper.train.main() (same class, same defaults) so
-    # an EarlyStopping callback can ride along — without --early-stop this is
-    # exactly the notebook's runpy path.
-    launcher = textwrap.dedent(f"""
-        import sys, pathlib, torch, logging
+    # clean progress callbacks / an EarlyStopping callback can ride along.
+    # warnings are silenced at source (dependency deprecations are filtered
+    # again locally in run_bash_stream as a second line of defence).
+    launcher = textwrap.dedent("""
+        import os, sys, time, pathlib, warnings, logging
+        warnings.filterwarnings("ignore")
+        os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+        logging.getLogger("numexpr").setLevel(logging.WARNING)
+        import torch
         torch.serialization.add_safe_globals([pathlib.PosixPath])
-        logging.basicConfig(level=logging.INFO)
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.deterministic = False
-        from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping
+        from lightning.pytorch.callbacks import Callback, ModelCheckpoint, EarlyStopping
         from piper.train.__main__ import VitsLightningCLI
         from piper.train.vits.dataset import VitsDataModule
         from piper.train.vits.lightning import VitsModel
-        callbacks = [ModelCheckpoint(save_last=True, save_top_k=1)]
-        early_stop = {args.early_stop!r}
+
+        class PhaseProgress(Callback):
+            def __init__(self, phase, max_epochs):
+                self.phase = phase
+                self.max_epochs = int(max_epochs) if max_epochs else 0
+                self.started = time.time()
+                self.epoch_t0 = self.started
+                self.last_hb = 0.0
+                self.g = []
+                self.d = []
+
+            @staticmethod
+            def _metric(trainer, key):
+                v = trainer.callback_metrics.get(key)
+                if v is None:
+                    return None
+                try:
+                    return float(v.detach().cpu()) if hasattr(v, "detach") else float(v)
+                except Exception:
+                    return None
+
+            def on_train_epoch_start(self, trainer, pl_module):
+                self.epoch_t0 = time.time()
+                self.last_hb = 0.0
+                self.g = []
+                self.d = []
+
+            def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+                g = self._metric(trainer, "loss_g")
+                d = self._metric(trainer, "loss_d")
+                if g is not None: self.g.append(g)
+                if d is not None: self.d.append(d)
+                now = time.time()
+                if now - self.last_hb >= 30:
+                    self.last_hb = now
+                    total = getattr(trainer, "num_training_batches", 0) or 0
+                    done = batch_idx + 1
+                    bits = [f"[phase {self.phase}] epoch {trainer.current_epoch + 1}/{self.max_epochs or '?'}",
+                            f"batch {done}/{total}" if total else f"batch {done}"]
+                    if g is not None: bits.append(f"loss_g {g:.4f}")
+                    if d is not None: bits.append(f"loss_d {d:.4f}")
+                    bits.append(f"{time.time() - self.epoch_t0:.0f}s")
+                    print(" · ".join(bits), flush=True)
+
+            def on_train_epoch_end(self, trainer, pl_module):
+                val = self._metric(trainer, "val_loss")
+                g = sum(self.g) / len(self.g) if self.g else self._metric(trainer, "loss_g")
+                d = sum(self.d) / len(self.d) if self.d else self._metric(trainer, "loss_d")
+                lr = None
+                if getattr(trainer, "optimizers", None):
+                    try:
+                        lr = trainer.optimizers[0].param_groups[0].get("lr")
+                    except Exception:
+                        pass
+                bits = [f"[phase {self.phase}] epoch {trainer.current_epoch + 1}/{self.max_epochs or '?'}",
+                        f"done in {time.time() - self.epoch_t0:.0f}s"]
+                if g is not None: bits.append(f"loss_g {g:.4f}")
+                if d is not None: bits.append(f"loss_d {d:.4f}")
+                if val is not None: bits.append(f"val_loss {val:.4f}")
+                if lr is not None: bits.append(f"lr {lr:.2e}")
+                print(" · ".join(bits), flush=True)
+
+            def on_fit_end(self, trainer, pl_module):
+                print(f"[phase {self.phase}] training loop finished in {time.time() - self.started:.0f}s", flush=True)
+
+        callbacks = [ModelCheckpoint(save_last=True, save_top_k=1),
+                     PhaseProgress(__PHASE_NAME__, __MAX_EPOCHS__)]
+        early_stop = __EARLY_STOP__
         if early_stop:
             callbacks.append(EarlyStopping(monitor='val_loss', patience=int(early_stop), mode='min'))
         VitsLightningCLI(VitsModel, VitsDataModule,
-                         trainer_defaults={{'max_epochs': -1, 'callbacks': callbacks}},
-                         args={cli_args!r})
+                         trainer_defaults={'max_epochs': -1, 'callbacks': callbacks,
+                                           'enable_progress_bar': False,
+                                           'enable_model_summary': False},
+                         args=__CLI_ARGS__)
     """)
+    launcher = (launcher
+                .replace("__PHASE_NAME__", repr(phase_name))
+                .replace("__MAX_EPOCHS__", repr(max_epochs))
+                .replace("__EARLY_STOP__", repr(args.early_stop))
+                .replace("__CLI_ARGS__", repr(cli_args)))
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
         f.write(launcher)
         launcher_path = f.name
@@ -1067,24 +1314,70 @@ def remote_train(args: argparse.Namespace) -> None:
         "phase": phases[0],
     }
     init_ckpt = Path(args.init_ckpt) if args.init_ckpt else None
+    if init_ckpt is not None and not init_ckpt.exists():
+        print(f"[remote] init checkpoint {init_ckpt} is not present on this VM")
+        init_ckpt = None
+    resumed = False
     if args.resume_state and Path(args.resume_state).exists():
-        prev = json.loads(Path(args.resume_state).read_text(encoding="utf-8"))
-        prev_done = bool(prev.get("done")) or set(prev.get("completed", [])) >= set(phases)
-        if (prev.get("voice") == args.voice_name and prev.get("phases") == phases
-                and prev.get("publish") == args.publish and not prev_done):
-            state = prev
-            print(f"[remote] resuming — completed phases: {prev.get('completed')}, "
-                  f"at: {prev.get('phase')}")
-        elif prev_done and prev.get("publish") == args.publish:
-            # A finished round's state can only mean the round is being
-            # re-trained (the deliverable was deleted) — never skip training.
-            print("[remote] resume state is from a finished round — starting the plan fresh")
-        else:
-            print("[remote] resume state does not match this run — starting the plan fresh")
+        try:
+            prev = json.loads(Path(args.resume_state).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"[remote] unreadable resume state ({e}) — starting the plan fresh")
+            prev = None
+        if isinstance(prev, dict):
+            same_run = (
+                prev.get("voice") == args.voice_name
+                and prev.get("phases") == phases
+                and prev.get("publish") == args.publish
+            )
+            if same_run and not prev.get("done"):
+                state = {**state, **prev}
+                state["completed"] = [p for p in state.get("completed", []) if p in phases]
+                state["done"] = False
+                resumed = True
+                if set(phases) <= set(state["completed"]):
+                    print("[remote] resuming — all phases complete; publishing the saved checkpoint")
+                else:
+                    next_phase = next((p for p in phases if p not in state["completed"]), "?")
+                    print(f"[remote] resuming — completed phases: {state['completed']}, "
+                          f"next: {next_phase}")
+            elif same_run and prev.get("done"):
+                # A finished round's state can only mean the round is being
+                # re-trained (the deliverable was deleted) — never skip training.
+                print("[remote] resume state is from a finished round — starting the plan fresh")
+            else:
+                print("[remote] resume state does not match this run — starting the plan fresh")
 
     pl_version = _get_pl_version()
     write_state(out_dir, state)
-    phase_ckpt: Path | None = init_ckpt
+
+    def resume_phase_ckpt() -> Path | None:
+        """Checkpoint to continue a resumed plan from.
+
+        Within one VM the saved path points at the previous phase's last.ckpt;
+        after a crash (fresh VM) that path is gone, so look for a chained
+        checkpoint and finally fall back to the uploaded crash-resume snapshot.
+        """
+        saved = state.get("last_ckpt")
+        if saved:
+            p = Path(saved)
+            if p.exists():
+                print(f"[remote] continuing from saved phase checkpoint: {p}")
+                return p
+        found = find_newest_ckpt([
+            data_root / "tts_output",
+            Path(f"{REMOTE_PIPER}/lightning_logs"),
+        ], name="last.ckpt")
+        if found is not None:
+            print(f"[remote] continuing from newest phase checkpoint: {found}")
+            return found
+        if init_ckpt is not None:
+            print(f"[remote] continuing from crash-resume checkpoint: {init_ckpt}")
+        return init_ckpt
+
+    phase_ckpt: Path | None = (
+        resume_phase_ckpt() if resumed and state.get("completed") else init_ckpt
+    )
     for idx, phase_name in enumerate(phases):
         if phase_name in state.get("completed", []):
             print(f"\n=== Skipping completed phase: {phase_name} ===")
@@ -1096,6 +1389,7 @@ def remote_train(args: argparse.Namespace) -> None:
               "· LR_DECAY =", cfg.get("LR_DECAY"), "· LR_DECAY_D =", cfg.get("LR_DECAY_D"))
         state.update(phase=phase_name, phase_index=idx)
         write_state(out_dir, state)
+        phase_t0 = time.time()
         run_training_phase(phase_name, cfg, args, phase_ckpt, pl_version, state, out_dir)
 
         # Phase chaining: the next phase continues from this phase's newest
@@ -1108,20 +1402,26 @@ def remote_train(args: argparse.Namespace) -> None:
         if phase_ckpt is None:
             raise Fail(f"phase {phase_name} produced no checkpoint")
         state.setdefault("completed", []).append(phase_name)
+        state["last_ckpt"] = str(phase_ckpt)
         write_state(out_dir, state)
+        print(f"[remote] phase {phase_name} finished in {fmt_duration(time.time() - phase_t0)}"
+              f" — checkpoint: {phase_ckpt}")
         if args.one_phase and not set(phases) <= set(state.get("completed", [])):
             print(f"[remote] --one-phase: {phase_name} done — handing control back")
             return
 
     # ── Publish the final checkpoint under its round name (notebook cell 12) ─
-    # The scan covers the notebook's search roots; our own published copies and
-    # the uploaded init checkpoint are excluded so a stale round can never win.
-    final = find_newest_ckpt([
-        data_root / "tts_output", data_root,
-        Path(f"{REMOTE_PIPER}/lightning_logs"), Path(REMOTE_PIPER),
-        Path("/tmp"), Path("/content"),
-    ], exclude={args.publish, f"{args.voice_name}-latest.ckpt", "init.ckpt"}
-       | {p.name for p in out_dir.glob("*.ckpt")}, name="*.ckpt")
+    # phase_ckpt is the last trained/chained checkpoint (or, when resuming a
+    # fully completed plan, the saved snapshot); fall back to the notebook
+    # search roots only if it is missing.
+    final: Path | None = phase_ckpt if phase_ckpt and phase_ckpt.exists() else None
+    if final is None:
+        final = find_newest_ckpt([
+            data_root / "tts_output", data_root,
+            Path(f"{REMOTE_PIPER}/lightning_logs"), Path(REMOTE_PIPER),
+            Path("/tmp"), Path("/content"),
+        ], exclude={args.publish, f"{args.voice_name}-latest.ckpt", "init.ckpt"}
+           | {p.name for p in out_dir.glob("*.ckpt")}, name="*.ckpt")
     if final is None:
         raise Fail("no checkpoint found after training")
     publish = out_dir / args.publish

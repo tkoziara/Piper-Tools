@@ -11,11 +11,12 @@ A common workflow is:
 
 Files in this repository:
 
-- `colab.sh` — driver for one-command training rounds on a Colab GPU (run/monitor/status/stop/logs/samples).
+- `colab.sh` — driver for one-command training rounds on a Colab GPU (run/monitor/status/stop/logs/samples/export-latest).
 - `Training.py` — the training runner: local orchestration over SSH plus the remote worker (the notebook logic as a script).
 - `install_system_deps.sh` — install required Debian/Ubuntu system packages.
 - `bootstrap.sh` — bootstrap the repo and Python environment; optionally installs system packages, clones `piper1-gpl`, builds native extensions, and installs Python dependencies into a venv.
 - `setup_venv.sh` — create and activate the local `.venv`, install Python requirements, and prepare the training/export environment.
+- `autoenv.sh` — optional per-directory shell setup: auto-detects `.venv`/`venv` and `environment*.sh`/`environment*.env`, activates on entering the repo and restores everything on exit; one shared implementation works across multiple repos.
 - `train.py` — main CLI wrapper for dataset initialization, training, and export.
 - `synth.py` — runtime synthesis script for built-in voices or a trained ONNX model.
 - `voice_samples.py` — batch-synthesize a phrase with all voice models for given languages, then interactively listen and approve/reject samples; supports playback with animated progress and single-key skip.
@@ -57,6 +58,16 @@ pip install --upgrade pip
 pip install piper-tts
 ```
 
+Optional shell auto-activation (same script works in any repo, auto-detects
+`.venv` or `venv` and sources `environment*.sh` / `environment*.env` before
+activating the venv, restoring everything on exit):
+
+```bash
+source ./autoenv.sh --install     # add hook to ~/.bashrc and activate now
+source ./autoenv.sh --status      # show detected venv/env files + state
+source ./autoenv.sh --uninstall   # remove hook and restore this shell
+```
+
 ## Training and export
 
 Use `train.py` for training and export. It can:
@@ -87,6 +98,8 @@ One command runs a full fine-tuning round on a rented Colab GPU over SSH
 ./colab.sh --lang en --init 3        # continue from tomek_en_3.ckpt → tomek_en_4.ckpt
 ./colab.sh --lang pl --dry-run       # show the derived plan, touch nothing
 ./colab.sh --lang pl --max-epochs 2  # quick test round (few epochs)
+./colab.sh export-latest --lang pl   # export ../PIPER/tomek_pl-latest.ckpt → .onnx + .wav
+                                     # (works even after an interrupted/failed round)
 ```
 
 What one round does:
@@ -115,11 +128,19 @@ Semantics, in order:
   exported, a complete pair is a loud no-op. To re-train, delete the `.ckpt`.
 - **Resume-safe**: re-run the same command after an interruption — the run
   continues from `tomek_<lang>-latest.ckpt` and the recorded phase.
+- **Testable partial checkpoints**: if a round fails or is interrupted, the last
+  synced `tomek_<lang>-latest.ckpt` can still be exported and synthesized for
+  testing; `./colab.sh` prints those exact commands as its final message, or
+  run `./colab.sh export-latest --lang <lang>` directly. A partial checkpoint is
+  not a substitute for the fully converged round output.
 - **Start point**: `--init zero|N|PATH` (default `zero` = generic
   `tomek_<lang>_zero.ckpt`), while the output number is always max n + 1.
 - **Hyperparameters** come from `create_phase_configs(sample count)` per phase;
   explicit flags (`--max-epochs`, `--batch-size`, `--learning-rate`, ...) win
   over the presets. `--early-stop PATIENCE` stops on a stalled `val_loss`.
+
+Phase progress is streamed as new log lines (no repeated tail polling),
+with per-epoch `loss_g`/`loss_d`/`val_loss`/`lr` summaries from the VM.
 
 In a second terminal: `./colab.sh monitor --lang pl` (GPU/CPU on the VM, session
 state, compute-unit balance, log tail), `./colab.sh status`, `./colab.sh stop`.

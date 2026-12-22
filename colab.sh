@@ -16,6 +16,8 @@
 #   ./colab.sh samples --lang pl       synthesize a <stem>.wav listening sample for
 #                                      every <stem>.onnx in ../PIPER (same stem as
 #                                      the .ckpt/.onnx pair; done after each run too)
+#   ./colab.sh export-latest --lang pl export tomek_pl-latest.ckpt (even from a
+#                                      failed/interrupted round) → .onnx + test .wav
 #
 # The run output is tee'd to logs/train-<date>.log; `monitor` tails the newest
 # one. Runs are resume-safe: re-run the same command after an interruption.
@@ -29,11 +31,11 @@ MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"     # seconds between monitor samples
 PIPER_DIR="${PIPER_DIR:-../PIPER}"             # checkpoint home (Training.py's --piper-dir)
 
 # ── pre-parse: --lang / --gpu / --session may appear anywhere ─────────────────
-CMD=""                                         # run (default) | monitor | status | stop | logs | samples | help
+CMD=""                                         # run (default) | monitor | status | stop | logs | samples | export-latest | help
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    run|monitor|status|stop|logs|samples|help) [ -n "$CMD" ] && ARGS+=("$1") || CMD="$1"; shift ;;
+    run|monitor|status|stop|logs|samples|export-latest|help) [ -n "$CMD" ] && ARGS+=("$1") || CMD="$1"; shift ;;
     --lang)     PROJ_LANG="$2"; shift 2 ;;
     --lang=*)   PROJ_LANG="${1#*=}"; shift ;;
     --gpu)      GPU="$2"; shift 2 ;;
@@ -55,7 +57,7 @@ TRAINING="Training.py"
 cd "$(dirname "$0")" || exit 2
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
   cat <<EOF
 
 Commands:
@@ -68,6 +70,10 @@ Commands:
             in $PIPER_DIR (same stem as the .ckpt/.onnx pair, e.g.
             tomek_pl_1.ckpt/.onnx → tomek_pl_1.wav); also runs after each
             successful round; missing/stale samples only — safe to re-run
+  export-latest
+            export $PIPER_DIR/tomek_<lang>-latest.ckpt → .onnx (+ .onnx.json)
+            and synthesize a matching .wav sample — works even when the last
+            round failed to converge / was interrupted
   stop      stop the Colab session '$SESSION'
   help      this text
 
@@ -142,7 +148,68 @@ cmd_run() {
     cmd_samples \
       || echo "colab.sh: WARNING: sample synthesis failed (the round output is fine) — retry: ./colab.sh samples --lang $PROJ_LANG"
   fi
+  # On failure, the last thing printed is how to test whatever checkpoint the
+  # failed round did manage to sync home (e.g. after just the warmup phase).
+  if [ "$rc" -ne 0 ] && [ -z "$dry" ]; then
+    print_failure_guidance
+  fi
   exit $rc
+}
+
+# Last message after a failed/interrupted round: how to export and try the
+# latest synced phase checkpoint even though the full plan did not finish.
+print_failure_guidance() {
+  local latest="$PIPER_DIR/tomek_${PROJ_LANG}-latest.ckpt"
+  local state="$PIPER_DIR/tomek_${PROJ_LANG}-latest.state.json"
+  local onnx="$PIPER_DIR/tomek_${PROJ_LANG}-latest.onnx"
+  local wav="$PIPER_DIR/tomek_${PROJ_LANG}-latest.wav"
+  local py=".venv/bin/python" voice text progress=""
+  if [ "$PROJ_LANG" = "en" ]; then
+    voice="en-us"; text="$SAMPLE_TEXT_EN"
+  else
+    voice="pl"; text="$SAMPLE_TEXT_PL"
+  fi
+  text="${SAMPLE_TEXT:-$text}"
+  [ -x "$py" ] || py="python3"
+  printf '\n────────────────────────────────────────────────────────────────\n'
+  printf '  THE ROUND DID NOT FINISH\n'
+  if [ -f "$latest" ]; then
+    local size
+    size=$(stat -c %s "$latest" 2>/dev/null | numfmt --to=iec 2>/dev/null || echo "?")
+    printf '  Latest synced checkpoint: %s (%s)\n' "$latest" "$size"
+    if [ -f "$state" ] && command -v python3 >/dev/null 2>&1; then
+      progress=$(python3 - "$state" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    s = json.load(open(sys.argv[1]))
+    done = s.get("completed", [])
+    phases = s.get("phases", [])
+    rem = [p for p in phases if p not in done]
+    print(f"completed: {', '.join(done) if done else 'none'}; "
+          f"remaining: {', '.join(rem) if rem else 'none'}")
+except Exception:
+    pass
+PY
+)
+    fi
+    [ -n "$progress" ] && printf '  Recorded progress: %s\n' "$progress"
+    printf '  It is NOT a fully converged model, but it is usable for testing export/synthesis.\n\n'
+    printf '  Export ONNX manually:\n'
+    printf '    %s train.py export --checkpoint %q --output %q --espeak-voice %s\n' \
+      "$py" "$latest" "$onnx" "$voice"
+    printf '  Shortcut (exports ONNX and synthesizes a test WAV):\n'
+    printf '    ./colab.sh export-latest --lang %s\n' "$PROJ_LANG"
+    printf '  Synthesize a test WAV manually:\n'
+    printf '    %s synth.py --model %q --text "%s" --out-file %q\n' \
+      "$py" "$onnx" "$text" "$wav"
+    printf '  Resume the full training round:\n'
+    printf '    ./colab.sh --lang %s\n' "$PROJ_LANG"
+  else
+    printf '  No synced phase checkpoint exists yet (%s is missing).\n' "$latest"
+    printf '  Resume the full training round:\n'
+    printf '    ./colab.sh --lang %s\n' "$PROJ_LANG"
+  fi
+  printf '────────────────────────────────────────────────────────────────\n'
 }
 
 cmd_monitor() {
@@ -224,7 +291,6 @@ cmd_samples() {
     [ -e "$onnx" ] || { echo "[samples] no ONNX models in $dir — nothing to synthesize"; return 0; }
     stem="${onnx%.onnx}"; wav="$stem.wav"
     if [ -f "$wav" ] && [ "$wav" -nt "$onnx" ]; then
-      echo "[samples] = ${wav##*/} — up to date"
       fresh=$((fresh + 1))
       continue
     fi
@@ -240,6 +306,29 @@ cmd_samples() {
   echo "[samples] $made new, $fresh up to date — in $dir"
 }
 
+cmd_export_latest() {
+  local latest="$PIPER_DIR/tomek_${PROJ_LANG}-latest.ckpt"
+  local onnx="$PIPER_DIR/tomek_${PROJ_LANG}-latest.onnx"
+  local wav="$PIPER_DIR/tomek_${PROJ_LANG}-latest.wav"
+  local py voice text
+  [ -f "$latest" ] || die "no latest checkpoint at $latest — run ./colab.sh --lang $PROJ_LANG first"
+  py=$(synth_python) || die "no python with the 'piper' package — try: ./setup_venv.sh"
+  if [ "$PROJ_LANG" = "en" ]; then
+    voice="en-us"; text="$SAMPLE_TEXT_EN"
+  else
+    voice="pl"; text="$SAMPLE_TEXT_PL"
+  fi
+  text="${SAMPLE_TEXT:-$text}"
+  echo "[export-latest] ${latest##*/} → ${onnx##*/} (this can take a minute) ..."
+  "$py" train.py export --checkpoint "$latest" --output "$onnx" --espeak-voice "$voice" \
+    || die "ONNX export failed for $latest"
+  echo "[export-latest] synthesizing ${wav##*/} ..."
+  "$py" synth.py --model "$onnx" --text "$text" --out-file "$wav" \
+    || die "sample synthesis failed (ONNX was still written: $onnx)"
+  echo "[export-latest] ✓ $onnx ($(stat -c %s "$onnx" | numfmt --to=iec))"
+  echo "[export-latest] ✓ $wav ($(stat -c %s "$wav" | numfmt --to=iec))"
+}
+
 cmd_stop() {
   need_colab
   echo "[colab.sh] stopping session '$SESSION' ..."
@@ -252,6 +341,7 @@ case "$CMD" in
   status)  cmd_status ;;
   logs)    cmd_logs ;;
   samples) cmd_samples ;;
+  export-latest) cmd_export_latest ;;
   stop)    cmd_stop ;;
   help)    usage ;;
   *)       die "unknown command '$CMD' (see: ./colab.sh help)" ;;
