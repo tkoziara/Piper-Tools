@@ -852,7 +852,7 @@ def run_round(args: argparse.Namespace) -> None:
                     print(f"[collab] ▶ phase {idx}/{len(plan_names)} {next_phase} — "
                           f"{plan_cfg[next_phase]['MAX_EPOCHS']} epochs, "
                           f"batch {plan_cfg[next_phase]['BATCH_SIZE']}")
-                    if cur_done:
+                    if cur_done and st.get("phase") == next_phase:
                         print(f"[collab]   resuming at {cur_done}/{cur_total or '?'} epochs")
                     last_phase_seen = next_phase
                 before = (set(st.get("completed", [])), st.get("phase"),
@@ -878,7 +878,9 @@ def run_round(args: argparse.Namespace) -> None:
                     if latest_ckpt.exists() and latest_state.exists():
                         shutil.copy2(latest_ckpt, prev_ckpt)
                         shutil.copy2(latest_state, prev_state)
-                if now[0] != before[0] or now[2] != before[2]:
+                # The phase name matters: warmup can end at the same epoch count
+                # where the next phase's first chunk ends (e.g. 10/10 → 10/21).
+                if now != before:
                     if not (set(plan_names) <= now_completed):
                         print(f"[collab]   {now[1] or '?'} {now[2]}/"
                               f"{int(st.get('phase_max_epochs') or 0) or '?'} epochs · "
