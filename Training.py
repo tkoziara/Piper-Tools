@@ -832,9 +832,13 @@ def run_round(args: argparse.Namespace) -> None:
         # stale local state mirror from an older run.
         completed = set(read_json(latest_state).get("completed", [])) if resume_pair is not None else set()
         last_phase_seen = ""
+        # Recovery budget: consecutive runtime losses without a synced chunk.
+        # A chunk that comes home resets it, so a long round can survive more
+        # than MAX_RECOVERIES losses in total as long as it keeps progressing.
+        recoveries = 0
 
         def train_loop() -> None:
-            nonlocal calls, completed, last_phase_seen
+            nonlocal calls, completed, last_phase_seen, recoveries
             while calls < max_calls:
                 st = read_json(latest_state)
                 if st:
@@ -860,6 +864,12 @@ def run_round(args: argparse.Namespace) -> None:
                 calls += 1
                 code = run_phase_call(remote, train_cmd)
                 if code != 0:
+                    # A vanished runtime can surface as any exit code, not just
+                    # SSH 255/42 (handled inside run_phase_call) — only a live
+                    # session makes this a real trainer failure.
+                    if not remote.session_exists():
+                        raise RuntimeLost(f"the Colab runtime '{session}' disappeared during "
+                                          f"the phase call (the trainer exited {code})")
                     raise Fail(f"remote training failed (exit {code}) — see the [remote] lines above "
                                f"(full log: {REMOTE_ROOT}/train.log on the VM)")
                 if not remote.session_exists():
@@ -890,13 +900,13 @@ def run_round(args: argparse.Namespace) -> None:
                                f"(completed: {sorted(now_completed)}; current: {now[1]} at "
                                f"{now[2]} epochs) — re-run: ./colab.sh --lang {lang}")
                 completed = now_completed
+                recoveries = 0   # a synced chunk means the round is progressing
             else:
                 remaining = [p for p in plan_names if p not in completed]
                 raise Fail(f"the round did not converge — completed: "
                            f"{[p for p in plan_names if p in completed]}; remaining: {remaining} — "
                            f"re-run to resume: ./colab.sh --lang {lang}")
 
-        recoveries = 0
         while True:
             try:
                 train_loop()
@@ -905,11 +915,27 @@ def run_round(args: argparse.Namespace) -> None:
                 if not args.auto_recover:
                     raise Fail(f"{e} (auto-recovery is disabled)") from None
                 if recoveries >= MAX_RECOVERIES:
-                    raise Fail(f"{e} (auto-recovery gave up after {MAX_RECOVERIES} attempts)") from None
+                    raise Fail(f"{e} (auto-recovery gave up after {MAX_RECOVERIES} attempts "
+                               f"without progress)") from None
                 recoveries += 1
                 print(f"\n[collab] {e}")
                 print(f"[collab] auto-recovering ({recoveries}/{MAX_RECOVERIES}) ...")
-                ensure_remote(True)
+                # Re-provisioning touches the network (upload/bootstrap) and can
+                # fail transiently; the local mirror is intact, so retry instead
+                # of ending the whole round on the first hiccup.
+                last_err: Fail | None = None
+                for attempt in range(1, 4):
+                    try:
+                        ensure_remote(True)
+                        break
+                    except Fail as err:
+                        last_err = err
+                        if attempt < 3:
+                            print(f"[collab] recovery attempt {attempt}/3 failed: {err}")
+                            print("[collab] retrying in 15s ...")
+                            time.sleep(15)
+                else:
+                    raise Fail(f"auto-recovery failed after 3 attempts: {last_err}") from None
 
         # ── Finalize: download the published ckpt, export ONNX ──────────────
         remote_name = f"out/{out_ckpt.name}"
@@ -969,19 +995,18 @@ def sync_latest(remote: "Remote", piper: Path, voice: str) -> None:
     print(f"  ↳ saved in {fmt_duration(time.time() - t0)}")
 
 
-def run_phase_call(remote: "Remote", train_cmd: str) -> int:
-    """One blocking SSH call: launch (or attach to) the phase trainer, stream its log.
+def phase_guard(remote_root: str, train_cmd: str, retry: bool = False) -> str:
+    """Shell guard: attach to the running trainer or start the next chunk.
 
-    The colab bridge allows a single SSH session at a time and holds the call
-    while the remote process tree runs — so waiting IS this call. The trainer
-    runs under nohup and detached: if the connection drops it keeps training,
-    and the next call attaches (pid-file check) instead of starting a duplicate.
-    The call's exit code is the trainer's.
+    On a retry after a broken SSH call, a trainer that finished during the
+    outage must be collected (its train.exit is still there), not relaunched:
+    restarting would silently train the next chunk in the same driver call and
+    skip the local sync at that boundary.
     """
-    r = REMOTE_ROOT
+    r = remote_root
     alive = (f"test -f {shq(r)}/train.pid && kill -0 $(cat {shq(r)}/train.pid) 2>/dev/null"
              f" && tr '\\0' ' ' < /proc/$(cat {shq(r)}/train.pid)/cmdline | grep -q 'remote train'")
-    guard = (
+    launch = (
         f"if {alive}; then\n"
         f"  echo '[collab] attaching to the running trainer'\n"
         f"else\n"
@@ -992,6 +1017,23 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
         f"  echo $! > {shq(r)}/train.pid\n"
         f"fi"
     )
+    if not retry:
+        return launch
+    return (f"if [ -f {shq(r)}/train.exit ]; then\n"
+            f"  echo '[collab] the trainer finished while the call was broken'\n"
+            f"else\n{launch}\nfi")
+
+
+def run_phase_call(remote: "Remote", train_cmd: str) -> int:
+    """One blocking SSH call: launch (or attach to) the phase trainer, stream its log.
+
+    The colab bridge allows a single SSH session at a time and holds the call
+    while the remote process tree runs — so waiting IS this call. The trainer
+    runs under nohup and detached: if the connection drops it keeps training,
+    and the next call attaches (pid-file check) instead of starting a duplicate.
+    The call's exit code is the trainer's.
+    """
+    r = REMOTE_ROOT
     # Stream only newly appended log lines (never re-print the last line every
     # poll): a line-count offset survives SSH re-attaches across calls.
     waiter = (
@@ -1030,7 +1072,7 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
     # Only the bridge's own failure (ssh exit 255) is retried: any other code
     # is the trainer's verdict and must not restart the phase.
     for attempt in range(1, 4):
-        code = run_bash_stream(remote.ssh(f"{guard}\n{waiter}"))
+        code = run_bash_stream(remote.ssh(f"{phase_guard(r, train_cmd, retry=attempt > 1)}\n{waiter}"))
         if code == 42:
             raise RuntimeLost(f"the Colab runtime '{remote.session}' was replaced "
                               f"mid-call (its uploaded workdir is gone)")
@@ -1658,7 +1700,9 @@ def remote_train(args: argparse.Namespace) -> None:
             print(f"[remote] continuing from newest phase checkpoint: {found}")
             return found
         if init_ckpt is not None:
-            print(f"[remote] continuing from crash-resume checkpoint: {init_ckpt}")
+            print(f"[remote] continuing from the uploaded crash-resume mirror: {init_ckpt} "
+                  f"({state.get('phase')} at {state.get('phase_epochs_done') or 0}/"
+                  f"{state.get('phase_max_epochs') or '?'} epochs)")
         return init_ckpt
 
     phase_ckpt: Path | None = resume_phase_ckpt() if resumed else init_ckpt
@@ -1686,7 +1730,7 @@ def remote_train(args: argparse.Namespace) -> None:
             print(f"[remote] {cur} is already complete ({done}/{total})")
         else:
             this_call = min(chunk, remaining) if chunk > 0 else remaining
-            print(f"[remote] {cur}: {done + this_call}/{total} epochs this call")
+            print(f"[remote] {cur}: training epochs {done + 1}-{done + this_call} of {total}")
             state_update(out_dir, state, phase=cur, phase_index=idx,
                          phase_epochs_done=done, phase_max_epochs=total)
             run_training_phase(cur, {**cfg, "MAX_EPOCHS": this_call}, args, phase_ckpt,
