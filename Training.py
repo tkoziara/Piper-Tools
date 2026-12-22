@@ -27,7 +27,10 @@ hyperparameters come from create_phase_configs(); explicit flags override them.
 Deliverable semantics: an existing tomek_<lang>_{n+1}.ckpt is never overwritten
 — a missing .onnx is just exported, a complete pair is a loud no-op. Runs are
 resume-safe: re-run the same command after an interruption (the state lives in
-PIPER/tomek_<lang>-latest.ckpt + .state.json).
+PIPER/tomek_<lang>-latest.ckpt + .state.json). A long phase runs as short
+--epoch-chunk calls, so the local mirror is never more than one chunk behind,
+and a lost Colab runtime is re-provisioned automatically (--disable-auto-recover
+turns that off).
 
 This file is also the remote worker — it uploads itself to the VM:
 
@@ -41,12 +44,15 @@ Usage (local):
                 [--lr-decay F] [--lr-decay-d F] [--shuffle strong|normal|weak|off]
                 [--num-workers N] [--precision 16|32] [--sample-rate N]
                 [--early-stop PATIENCE] [--ckpt-sync SECS] [--no-ckpt-sync]
+                [--epoch-chunk N] [--auto-recover|--disable-auto-recover]
+                [--force-resume]
                 [--gpu T4|L4|G4|A100|H100] [--keep] [--dry-run]
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -67,6 +73,12 @@ PHASE_ORDER = ["warmup", "alignment", "core_training", "consolidation", "fine_tu
 PHASE_CHOICES = PHASE_ORDER + ["all"]
 COLAB_GPUS = ["T4", "L4", "G4", "A100", "H100"]
 SHUFFLE_CHOICES = ["strong", "normal", "weak", "off"]
+
+# Resilience defaults: a long phase runs as several short SSH calls so the
+# local checkpoint/state stay fresh, and a lost runtime is re-provisioned
+# automatically instead of ending the round.
+DEFAULT_EPOCH_CHUNK = 10
+MAX_RECOVERIES = 3
 
 # Notebook defaults (Training_PL/EN.ipynb cell 2.1) — the phase presets of
 # create_phase_configs override most of these per phase; explicit CLI flags
@@ -104,6 +116,19 @@ class Fail(Exception):
     """User-facing error: printed without a traceback."""
 
 
+class RuntimeLost(Fail):
+    """The Colab runtime (or its uploaded workdir) vanished mid-run.
+
+    Raised only when re-attaching cannot work; run_round turns it into an
+    automatic re-provision + resume when auto-recovery is enabled.
+    """
+
+
+# state.json is mutated by the training loop and by the checkpoint sync
+# thread, so every mutation + write goes through this lock.
+_STATE_LOCK = threading.Lock()
+
+
 # ── Small helpers ─────────────────────────────────────────────────────────────
 
 def shq(s: str) -> str:
@@ -118,6 +143,60 @@ def run_bash(cmd: str, capture: bool = False) -> tuple[int, str, str]:
     proc = subprocess.run(["bash", "-c", "set -o pipefail; " + cmd],
                           capture_output=capture, text=True)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def read_json(path: Path) -> dict:
+    """A JSON object from `path`, or {} when it is missing/unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dataset_fingerprint(metadata_csv: Path) -> dict:
+    """Identity of the input deck: sample count + metadata hash."""
+    try:
+        raw = metadata_csv.read_bytes()
+    except OSError:
+        return {}
+    return {
+        "samples": sum(1 for line in raw.decode("utf-8", "replace").splitlines() if line.strip()),
+        "metadata_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def log_tail(log_path: Path, nbytes: int = 65536) -> str:
+    """The last `nbytes` of a log file (empty when unreadable)."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def last_epoch_from_log(log_path: Path) -> tuple[str, int] | None:
+    """(phase, 0-based epoch) of the last completed epoch in the trainer log."""
+    matches = re.findall(r"\[phase (\w+)\] epoch (\d+)/\d+ · done", log_tail(log_path))
+    if not matches:
+        return None
+    phase, epoch = matches[-1]
+    return phase, int(epoch) - 1
+
+
+def epoch_val_losses(log_path: Path, phase: str) -> list[float]:
+    """val_loss values of this phase's completed epochs (oldest first)."""
+    vals = []
+    for line in log_tail(log_path).splitlines():
+        if not re.match(rf"\[phase {re.escape(phase)}\] epoch \d+/\d+ · done", line):
+            continue
+        m = re.search(r"val_loss ([\d.eE+-]+)", line)
+        if m:
+            vals.append(float(m.group(1)))
+    return vals
 
 
 def which_sync(cmd: str) -> str | None:
@@ -155,6 +234,29 @@ def human_size(path: Path) -> str:
         return human_bytes(float(path.stat().st_size))
     except OSError:
         return "?"
+
+
+def validate_resume_pair(ckpt: Path, state_path: Path) -> bool:
+    """Whether a locally mirrored checkpoint is complete enough to resume from."""
+    st = read_json(state_path)
+    if not st:
+        print(f"[collab] WARNING: {state_path.name} is missing or unreadable")
+        return False
+    try:
+        size = ckpt.stat().st_size
+    except OSError:
+        return False
+    expected = st.get("checkpoint_size")
+    if expected is not None:
+        try:
+            expected = int(expected)
+        except (TypeError, ValueError):
+            expected = None
+    if expected and expected != size:
+        print(f"[collab] WARNING: {ckpt.name} is {human_bytes(size)} but the saved "
+              f"state expects {human_bytes(expected)} — the checkpoint is incomplete")
+        return False
+    return True
 
 
 def fmt_duration(seconds: float) -> str:
@@ -362,6 +464,9 @@ def print_plan(args: argparse.Namespace, samples: Path, deck: Path, piper: Path,
     print(f"  session         : {session} (GPU {args.gpu}{', kept' if args.keep else ''})")
     print(f"  phase preset    : {args.phase}"
           + (f"  · early-stop patience {args.early_stop}" if args.early_stop else ""))
+    chunk_txt = f"{args.epoch_chunk}-epoch calls" if args.epoch_chunk else "one call per phase"
+    print(f"  resilience      : {chunk_txt} · "
+          f"auto-recover {'on' if args.auto_recover else 'off'}")
     plan = phase_plan(args.lang, max(n_samples, 1), args.phase)
     total_epochs = sum(override_applied(cfg, args)["MAX_EPOCHS"] for _, cfg in plan)
     for name, cfg in plan:
@@ -408,6 +513,26 @@ class Remote:
 
     def sh(self, remote: str, capture: bool = True) -> tuple[int, str, str]:
         return run_bash(self.ssh(remote), capture=capture)
+
+    def session_exists(self) -> bool:
+        """Whether the Colab session still exists (read-only — never creates one)."""
+        code, out, err = run_bash(
+            f"{shq(self.colab_abs)} status -s {shq(self.session)}", capture=True)
+        return code == 0 and "not found" not in (out + err).lower()
+
+    def session_hardware(self) -> str:
+        """The runtime's hardware label from `colab status` ('' when unknown)."""
+        code, out, err = run_bash(
+            f"{shq(self.colab_abs)} status -s {shq(self.session)}", capture=True)
+        if code != 0:
+            return ""
+        m = re.search(r"Hardware:\s*([^\s|]+)", out + err, re.IGNORECASE)
+        return m.group(1) if m else ""
+
+    def has_bundle(self) -> bool:
+        """Whether this runtime still carries the uploaded /content/piper-run."""
+        code, _, _ = self.sh(f"test -f {shq(REMOTE_ROOT)}/Training.py")
+        return code == 0
 
     def provision(self) -> None:
         print("[collab] connecting — the first run opens a Google login in your browser ...")
@@ -489,6 +614,10 @@ class Remote:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def remote_mtime_size(self, remote_rel: str) -> tuple[float, int] | None:
+        # A missing session must never be silently re-created just to stat a
+        # file: callers treat None as "nothing to sync" and the round decides.
+        if not self.session_exists():
+            return None
         code, out, _ = self.sh(f"stat -c '%Y %s' {shq(REMOTE_ROOT + '/' + remote_rel)} 2>/dev/null")
         if code != 0 or not out.strip():
             return None
@@ -513,6 +642,9 @@ def remote_train_cmd(args: argparse.Namespace, voice: str, publish: str) -> str:
         cmd += " --no-ckpt-sync"
     else:
         cmd += opt("ckpt-sync", args.ckpt_sync)
+    cmd += opt("epoch-chunk", args.epoch_chunk)
+    if args.force_resume:
+        cmd += " --force-resume"
     for flag, v in (
         ("max-epochs", args.max_epochs), ("batch-size", args.batch_size),
         ("segment-size", args.segment_size), ("precision", args.precision),
@@ -548,8 +680,19 @@ def run_round(args: argparse.Namespace) -> None:
     resume_pair: tuple[Path, Path] | None = None
     latest_ckpt = piper / f"{voice}-latest.ckpt"
     latest_state = piper / f"{voice}-latest.state.json"
+    prev_ckpt = piper / f"{voice}-latest-prev.ckpt"
+    prev_state = piper / f"{voice}-latest-prev.state.json"
     if latest_ckpt.exists() and latest_state.exists() and args.init is None:
-        resume_pair = (latest_ckpt, latest_state)
+        if validate_resume_pair(latest_ckpt, latest_state):
+            resume_pair = (latest_ckpt, latest_state)
+        elif prev_ckpt.exists() and prev_state.exists() and validate_resume_pair(prev_ckpt, prev_state):
+            print(f"[collab] falling back to the previous phase checkpoint {prev_ckpt.name}")
+            shutil.copy2(prev_ckpt, latest_ckpt)
+            shutil.copy2(prev_state, latest_state)
+            resume_pair = (latest_ckpt, latest_state)
+        else:
+            raise Fail(f"the resume checkpoint {latest_ckpt} is incomplete and there is no "
+                       f"valid previous copy — delete it or pass --init to start over")
     init_ckpt, resume_ckpt, out_ckpt, out_n = resolve_checkpoints(args, piper, lang, resume_pair)
     out_onnx = out_ckpt.with_suffix(".onnx")
 
@@ -593,6 +736,7 @@ def run_round(args: argparse.Namespace) -> None:
     print(f"[plan]   {'total':<15} epochs {sum(c['MAX_EPOCHS'] for c in plan_cfg.values()):>4}"
           f"  ({len(plan_cfg)} phase(s))")
 
+    chunk = max(0, int(args.epoch_chunk or 0))
     stage = Path(tempfile.mkdtemp(prefix="piper-collab-"))
     remote = Remote(colab_bin, session, args.gpu)
     stop_done = False
@@ -608,15 +752,9 @@ def run_round(args: argparse.Namespace) -> None:
         run_bash(f"{shq(colab_bin)} stop -s {shq(session)}", capture=True)
         print(f"[collab] session {session} stopped")
 
-    try:
-        stage_bundle(stage, deck, init_ckpt, resume_pair)
-        remote.provision()
-        remote.upload(stage)
-
-        # The remote worker persists its own state at out/state.json. Seed it
-        # from the uploaded crash-resume mirror, or clear a stale one so a
-        # fresh round always starts from the plan's first phase.
-        if resume_pair is not None:
+    def seed_remote_state() -> None:
+        """Copy the uploaded mirror into the worker's state (or clear it)."""
+        if (stage / "state.json").exists():
             code, out, err = remote.sh(
                 f"mkdir -p {shq(REMOTE_ROOT)}/out && "
                 f"cp {shq(REMOTE_ROOT)}/state.json {shq(REMOTE_ROOT)}/out/state.json")
@@ -625,6 +763,7 @@ def run_round(args: argparse.Namespace) -> None:
         if code != 0:
             raise Fail(f"cannot seed the remote resume state (exit {code}):\n{out}\n{err}")
 
+    def bootstrap() -> None:
         print("[collab] provisioning the VM — first run builds the piper stack (5-10 min) ...")
         code, out, err = remote.sh(f"python3 {shq(REMOTE_ROOT)}/Training.py --remote bootstrap")
         if code != 0:
@@ -634,59 +773,141 @@ def run_round(args: argparse.Namespace) -> None:
         if vm_info:
             print("[collab] VM ready — " + " · ".join(vm_info))
 
+    def ensure_remote(recovery: bool) -> None:
+        """Provision/upload/bootstrap the VM, or reuse a surviving runtime."""
+        if recovery and remote.session_exists():
+            if remote.has_bundle():
+                print("[collab] reusing the existing runtime and uploaded bundle")
+                return
+            # An empty replacement runtime may have been created without the
+            # requested GPU (the retry passes no --gpu once a runtime exists) —
+            # drop it so the re-provision below sizes the GPU correctly.
+            hw = remote.session_hardware()
+            if hw and args.gpu and not hw.upper().startswith(args.gpu.upper()):
+                print(f"[collab] the replacement runtime is {hw}, not {args.gpu} — recreating it")
+                run_bash(f"{shq(colab_bin)} stop -s {shq(session)}", capture=True)
+        if recovery:
+            # The runtime is new (or empty): restart from the freshest local
+            # mirror so the worker resumes at the last synced chunk.
+            if latest_ckpt.exists() and latest_state.exists():
+                stage_bundle(stage, deck, None, (latest_ckpt, latest_state))
+            else:
+                stage_bundle(stage, deck, init_ckpt, None)
+            # A replacement runtime must be requested with the wanted GPU
+            # (provision() clears this flag once a runtime exists).
+            remote.gpu = args.gpu or ""
+        remote.provision()
+        remote.upload(stage)
+        seed_remote_state()
+        bootstrap()
+
+    try:
+        stage_bundle(stage, deck, init_ckpt, resume_pair)
+        ensure_remote(False)
+
         train_cmd = remote_train_cmd(args, voice, out_ckpt.name)
         print(f"\n[collab] training on the GPU — {args.phase} phase(s), output {out_ckpt.name}")
         if resume_pair is not None:
+            st0 = read_json(latest_state)
+            extra = (f", {st0.get('phase_epochs_done')}/{st0.get('phase_max_epochs')} epochs"
+                     if st0.get("phase_epochs_done") else "")
             print(f"[collab] resuming from {resume_ckpt.name} "
-                  f"({json.loads(latest_state.read_text()).get('phase', '?')} phase)")
+                  f"({st0.get('phase', '?')} phase{extra})")
+        if chunk:
+            print(f"[collab] resilience: {chunk}-epoch calls · auto-recover "
+                  f"{'on' if args.auto_recover else 'off'}")
 
-        # ── One blocking SSH call per phase ─────────────────────────────────
-        # Each call trains at most one phase (the worker's out/state.json tracks
-        # the plan), streams the remote log while it runs, and the phase
-        # checkpoint comes home between calls as crash insurance. A dropped
-        # call never kills the trainer — the next call (or a re-run) attaches.
+        # ── Chunked blocking SSH calls ──────────────────────────────────────
+        # Each call trains at most --epoch-chunk epochs (the worker's
+        # out/state.json tracks the phase and its epochs_done), streams the
+        # remote log while it runs, and the checkpoint + state come home
+        # between calls as crash insurance. A lost runtime is re-provisioned
+        # and the round continues from the local mirror.
         plan_names = [name for name, _ in plan]
         started = time.time()
         calls = 0
+        max_calls = ((sum(max(1, -(-int(c["MAX_EPOCHS"]) // chunk)) for c in plan_cfg.values())
+                      if chunk else len(plan_names)) + len(plan_names) + 6)
         # A fresh round (explicit --init or no resume pair) must ignore any
         # stale local state mirror from an older run.
-        completed = local_completed(latest_state) if resume_pair is not None else set()
-        for _ in range(len(plan_names) + 2):
-            done_all = set(plan_names) <= completed
-            if done_all and remote.remote_mtime_size(f"out/{out_ckpt.name}") is not None:
-                if calls == 0:
-                    print("[collab] the round is already finished on the VM — downloading only")
+        completed = set(read_json(latest_state).get("completed", [])) if resume_pair is not None else set()
+        last_phase_seen = ""
+
+        def train_loop() -> None:
+            nonlocal calls, completed, last_phase_seen
+            while calls < max_calls:
+                st = read_json(latest_state)
+                if st:
+                    completed = set(st.get("completed", []))
+                done_all = set(plan_names) <= completed
+                if done_all and remote.remote_mtime_size(f"out/{out_ckpt.name}") is not None:
+                    if calls == 0:
+                        print("[collab] the round is already finished on the VM — downloading only")
+                    return
+                next_phase = next((p for p in plan_names if p not in completed), None)
+                cur_done = int(st.get("phase_epochs_done") or 0)
+                cur_total = int(st.get("phase_max_epochs") or 0)
+                if next_phase is not None and next_phase != last_phase_seen:
+                    idx = plan_names.index(next_phase) + 1
+                    print(f"[collab] ▶ phase {idx}/{len(plan_names)} {next_phase} — "
+                          f"{plan_cfg[next_phase]['MAX_EPOCHS']} epochs, "
+                          f"batch {plan_cfg[next_phase]['BATCH_SIZE']}")
+                    if cur_done:
+                        print(f"[collab]   resuming at {cur_done}/{cur_total or '?'} epochs")
+                    last_phase_seen = next_phase
+                before = (set(st.get("completed", [])), st.get("phase"),
+                          int(st.get("phase_epochs_done") or 0))
+                calls += 1
+                code = run_phase_call(remote, train_cmd)
+                if code != 0:
+                    raise Fail(f"remote training failed (exit {code}) — see the [remote] lines above "
+                               f"(full log: {REMOTE_ROOT}/train.log on the VM)")
+                if not remote.session_exists():
+                    raise RuntimeLost(f"the Colab runtime '{session}' disappeared after the phase call")
+                sync_latest(remote, piper, voice)
+                st = read_json(latest_state)
+                now_completed = set(st.get("completed", []))
+                now = (now_completed, st.get("phase"), int(st.get("phase_epochs_done") or 0))
+                for p in [p for p in plan_names if p in now_completed and p not in completed]:
+                    idx = plan_names.index(p) + 1
+                    print(f"[collab] ✓ phase {idx}/{len(plan_names)} {p} complete "
+                          f"({sum(1 for x in plan_names if x in now_completed)}/"
+                          f"{len(plan_names)}) · {fmt_duration(time.time() - started)} elapsed")
+                    # One extra phase-boundary snapshot: if the live mirror is
+                    # ever corrupted, the previous completed phase survives.
+                    if latest_ckpt.exists() and latest_state.exists():
+                        shutil.copy2(latest_ckpt, prev_ckpt)
+                        shutil.copy2(latest_state, prev_state)
+                if now[0] != before[0] or now[2] != before[2]:
+                    if not (set(plan_names) <= now_completed):
+                        print(f"[collab]   {now[1] or '?'} {now[2]}/"
+                              f"{int(st.get('phase_max_epochs') or 0) or '?'} epochs · "
+                              f"chunk synced → {latest_ckpt.name}")
+                elif not (set(plan_names) <= now_completed):
+                    raise Fail(f"phase call finished without any progress "
+                               f"(completed: {sorted(now_completed)}; current: {now[1]} at "
+                               f"{now[2]} epochs) — re-run: ./colab.sh --lang {lang}")
+                completed = now_completed
+            else:
+                remaining = [p for p in plan_names if p not in completed]
+                raise Fail(f"the round did not converge — completed: "
+                           f"{[p for p in plan_names if p in completed]}; remaining: {remaining} — "
+                           f"re-run to resume: ./colab.sh --lang {lang}")
+
+        recoveries = 0
+        while True:
+            try:
+                train_loop()
                 break
-            next_phase = next((p for p in plan_names if p not in completed), None)
-            if next_phase is not None:
-                idx = plan_names.index(next_phase) + 1
-                c = plan_cfg[next_phase]
-                print(f"[collab] ▶ phase {idx}/{len(plan_names)} {next_phase} — "
-                      f"{c['MAX_EPOCHS']} epochs, batch {c['BATCH_SIZE']}")
-            calls += 1
-            code = run_phase_call(remote, train_cmd)
-            if code != 0:
-                raise Fail(f"remote training failed (exit {code}) — see the [remote] lines above "
-                           f"(full log: {REMOTE_ROOT}/train.log on the VM)")
-            sync_latest(remote, piper, voice)
-            now_completed = local_completed(latest_state)
-            newly = [p for p in plan_names if p in now_completed and p not in completed]
-            for p in newly:
-                idx = plan_names.index(p) + 1
-                print(f"[collab] ✓ phase {idx}/{len(plan_names)} {p} complete "
-                      f"({sum(1 for x in plan_names if x in now_completed)}/"
-                      f"{len(plan_names)}) · {fmt_duration(time.time() - started)} elapsed")
-            if now_completed == completed and not (set(plan_names) <= now_completed):
-                raise Fail(f"phase call finished without completing a phase "
-                           f"(completed: {sorted(completed)}; remaining: "
-                           f"{[p for p in plan_names if p not in completed]}) — "
-                           f"re-run: ./colab.sh --lang {lang}")
-            completed = now_completed
-        else:
-            remaining = [p for p in plan_names if p not in completed]
-            raise Fail(f"the round did not converge — completed: "
-                       f"{[p for p in plan_names if p in completed]}; remaining: {remaining} — "
-                       f"re-run to resume: ./colab.sh --lang {lang}")
+            except RuntimeLost as e:
+                if not args.auto_recover:
+                    raise Fail(f"{e} (auto-recovery is disabled)") from None
+                if recoveries >= MAX_RECOVERIES:
+                    raise Fail(f"{e} (auto-recovery gave up after {MAX_RECOVERIES} attempts)") from None
+                recoveries += 1
+                print(f"\n[collab] {e}")
+                print(f"[collab] auto-recovering ({recoveries}/{MAX_RECOVERIES}) ...")
+                ensure_remote(True)
 
         # ── Finalize: download the published ckpt, export ONNX ──────────────
         remote_name = f"out/{out_ckpt.name}"
@@ -695,10 +916,13 @@ def run_round(args: argparse.Namespace) -> None:
             raise Fail(f"the run finished but {remote_name} is missing on the VM")
         print(f"[collab] ↓ {out_ckpt.name} ({stamp[1] / 1e6:.0f} MB)")
         remote.download(remote_name, out_ckpt, quiet=True)
-        if latest_ckpt.exists():
-            latest_ckpt.unlink()
-            latest_state.unlink(missing_ok=True)
-            print(f"[collab] removed the stale {latest_ckpt.name} — the round is complete")
+        for stale in (latest_ckpt, prev_ckpt):
+            if stale.exists():
+                stale.unlink()
+        latest_state.unlink(missing_ok=True)
+        prev_state.unlink(missing_ok=True)
+        if latest_ckpt.exists() or prev_ckpt.exists():
+            print(f"[collab] removed the stale resume snapshots")
         export_onnx(out_ckpt, out_onnx, lang)
 
         elapsed = int(time.time() - started)
@@ -743,16 +967,6 @@ def sync_latest(remote: "Remote", piper: Path, voice: str) -> None:
     print(f"  ↳ saved in {fmt_duration(time.time() - t0)}")
 
 
-def local_completed(state_path: Path) -> set[str]:
-    """Phases marked done in the local mirror of the worker's state.json."""
-    if not state_path.exists():
-        return set()
-    try:
-        return set(json.loads(state_path.read_text(encoding="utf-8")).get("completed", []))
-    except (OSError, ValueError):
-        return set()
-
-
 def run_phase_call(remote: "Remote", train_cmd: str) -> int:
     """One blocking SSH call: launch (or attach to) the phase trainer, stream its log.
 
@@ -779,6 +993,9 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
     # Stream only newly appended log lines (never re-print the last line every
     # poll): a line-count offset survives SSH re-attaches across calls.
     waiter = (
+        # A replaced runtime has no uploaded workdir: never pretend to attach
+        # to it (exit 42 is mapped to RuntimeLost below).
+        f"[ -d {shq(r)} ] || {{ echo '[vm] the remote workdir is gone (the runtime was replaced)'; exit 42; }}\n"
         f"LOG={shq(r)}/train.log\n"
         f"POS={shq(r)}/train.log.pos\n"
         f"shown=0\n"
@@ -812,11 +1029,17 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
     # is the trainer's verdict and must not restart the phase.
     for attempt in range(1, 4):
         code = run_bash_stream(remote.ssh(f"{guard}\n{waiter}"))
+        if code == 42:
+            raise RuntimeLost(f"the Colab runtime '{remote.session}' was replaced "
+                              f"mid-call (its uploaded workdir is gone)")
         if code != 255:
             return code
-        print(f"[collab] the SSH call broke (exit {code}) — re-attaching "
-              f"(attempt {attempt + 1}/3) ...")
-        time.sleep(15)
+        if not remote.session_exists():
+            raise RuntimeLost(f"the Colab runtime '{remote.session}' disappeared mid-call")
+        if attempt < 3:
+            print(f"[collab] the SSH call broke (exit {code}) — re-attaching "
+                  f"(attempt {attempt + 1}/3) ...")
+            time.sleep(15)
     return code
 
 
@@ -977,6 +1200,18 @@ def find_newest_ckpt(roots: list[Path], exclude: set[str] | None = None,
     return max(cands)[1] if cands else None
 
 
+def prune_old_versions(tts_output: Path, keep: int = 2) -> None:
+    """Drop old lightning_logs/version_* dirs (each holds ~1.7 GB of ckpts)."""
+    logs = tts_output / "lightning_logs"
+    if not logs.is_dir():
+        return
+    versions = sorted(
+        (d for d in logs.iterdir() if d.is_dir() and re.fullmatch(r"version_\d+", d.name)),
+        key=lambda d: d.stat().st_mtime)
+    for d in versions[:-keep] if keep else versions:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def sanitize_checkpoint(ckpt_path: Path, out: Path, pl_version: str) -> Path:
     """Notebook cell 10: weights-only checkpoint (strip hparams, inject PL version)."""
     import torch
@@ -994,6 +1229,11 @@ def sanitize_checkpoint(ckpt_path: Path, out: Path, pl_version: str) -> Path:
 
 
 def write_state(out_dir: Path, state: dict) -> None:
+    with _STATE_LOCK:
+        _write_state_locked(out_dir, state)
+
+
+def _write_state_locked(out_dir: Path, state: dict) -> None:
     state["updated"] = time.time()
     fd, tmp = tempfile.mkstemp(dir=str(out_dir), prefix=".state.", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1001,9 +1241,17 @@ def write_state(out_dir: Path, state: dict) -> None:
     os.replace(tmp, out_dir / "state.json")
 
 
+def state_update(out_dir: Path, state: dict, **changes) -> None:
+    """Apply changes and persist the shared state atomically (thread-safe)."""
+    with _STATE_LOCK:
+        state.update(changes)
+        _write_state_locked(out_dir, state)
+
+
 def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
                        phase_ckpt: Path | None, pl_version: str,
-                       state: dict, out_dir: Path) -> None:
+                       state: dict, out_dir: Path,
+                       epoch_offset: int = 0, epoch_total: int | None = None) -> None:
     """Notebook cell 10 — sanitize, launch piper.train, stream, sync checkpoints."""
     import torch
     import textwrap
@@ -1088,20 +1336,26 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.deterministic = False
-        from lightning.pytorch.callbacks import Callback, ModelCheckpoint, EarlyStopping
+        from lightning.pytorch.callbacks import Callback, ModelCheckpoint
         from piper.train.__main__ import VitsLightningCLI
         from piper.train.vits.dataset import VitsDataModule
         from piper.train.vits.lightning import VitsModel
 
         class PhaseProgress(Callback):
-            def __init__(self, phase, max_epochs):
+            def __init__(self, phase, max_epochs, epoch_offset=0, epoch_total=None):
                 self.phase = phase
                 self.max_epochs = int(max_epochs) if max_epochs else 0
+                self.offset = int(epoch_offset or 0)
+                self.total = int(epoch_total or max_epochs or 0)
                 self.started = time.time()
                 self.epoch_t0 = self.started
                 self.last_hb = 0.0
                 self.g = []
                 self.d = []
+
+            def _epoch_label(self, trainer):
+                return (f"epoch {self.offset + trainer.current_epoch + 1}/"
+                        f"{self.total or '?'}")
 
             @staticmethod
             def _metric(trainer, key):
@@ -1129,7 +1383,7 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
                     self.last_hb = now
                     total = getattr(trainer, "num_training_batches", 0) or 0
                     done = batch_idx + 1
-                    bits = [f"[phase {self.phase}] epoch {trainer.current_epoch + 1}/{self.max_epochs or '?'}",
+                    bits = [f"[phase {self.phase}] {self._epoch_label(trainer)}",
                             f"batch {done}/{total}" if total else f"batch {done}"]
                     if g is not None: bits.append(f"loss_g {g:.4f}")
                     if d is not None: bits.append(f"loss_d {d:.4f}")
@@ -1146,7 +1400,7 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
                         lr = trainer.optimizers[0].param_groups[0].get("lr")
                     except Exception:
                         pass
-                bits = [f"[phase {self.phase}] epoch {trainer.current_epoch + 1}/{self.max_epochs or '?'}",
+                bits = [f"[phase {self.phase}] {self._epoch_label(trainer)}",
                         f"done in {time.time() - self.epoch_t0:.0f}s"]
                 if g is not None: bits.append(f"loss_g {g:.4f}")
                 if d is not None: bits.append(f"loss_d {d:.4f}")
@@ -1158,10 +1412,8 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
                 print(f"[phase {self.phase}] training loop finished in {time.time() - self.started:.0f}s", flush=True)
 
         callbacks = [ModelCheckpoint(save_last=True, save_top_k=1),
-                     PhaseProgress(__PHASE_NAME__, __MAX_EPOCHS__)]
-        early_stop = __EARLY_STOP__
-        if early_stop:
-            callbacks.append(EarlyStopping(monitor='val_loss', patience=int(early_stop), mode='min'))
+                     PhaseProgress(__PHASE_NAME__, __MAX_EPOCHS__,
+                                   __EPOCH_OFFSET__, __EPOCH_TOTAL__)]
         VitsLightningCLI(VitsModel, VitsDataModule,
                          trainer_defaults={'max_epochs': -1, 'callbacks': callbacks,
                                            'enable_progress_bar': False,
@@ -1171,7 +1423,8 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
     launcher = (launcher
                 .replace("__PHASE_NAME__", repr(phase_name))
                 .replace("__MAX_EPOCHS__", repr(max_epochs))
-                .replace("__EARLY_STOP__", repr(args.early_stop))
+                .replace("__EPOCH_OFFSET__", repr(int(epoch_offset)))
+                .replace("__EPOCH_TOTAL__", repr(int(epoch_total) if epoch_total else None))
                 .replace("__CLI_ARGS__", repr(cli_args)))
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
         f.write(launcher)
@@ -1207,19 +1460,25 @@ def run_training_phase(phase_name: str, cfg: dict, args: argparse.Namespace,
             if size1 != size2 or mtime1 != mtime2:
                 print("[ckpt-sync] checkpoint is still changing, will retry next poll", flush=True)
                 return
+            size = size2
         except OSError:
             return
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            staging = Path("/tmp") / f"_ckpt_sync_staging_{args.voice_name}.ckpt"
+            # Atomic: a death mid-copy must never leave a truncated snapshot
+            # under the name the local side resumes from.
+            staging = out_dir / f".{sync_stable.name}.part"
             try:
                 shutil.copy2(str(src), str(staging))
-                shutil.copy2(str(staging), str(sync_stable))
+                os.replace(staging, sync_stable)
             finally:
                 staging.unlink(missing_ok=True)
             last_synced_mtime[0] = mtime
-            state.update(phase=phase_name, checkpoint_mtime=mtime)
-            write_state(out_dir, state)
+            changes = dict(phase=phase_name, checkpoint_mtime=mtime, checkpoint_size=size)
+            progress = last_epoch_from_log(Path(REMOTE_ROOT) / "train.log")
+            if progress is not None:
+                changes.update(checkpoint_phase=progress[0], checkpoint_epoch=progress[1])
+            state_update(out_dir, state, **changes)
             tag = f" ({label})" if label else ""
             print(f"[ckpt-sync{tag}] saved → {sync_stable.name}  (source: {src.name})", flush=True)
         except FileNotFoundError:
@@ -1295,7 +1554,8 @@ def remote_train(args: argparse.Namespace) -> None:
     csv_path = data_root / "metadata.csv"
     if not csv_path.exists():
         raise Fail(f"missing dataset: {csv_path}")
-    n_samples = sum(1 for line in csv_path.read_text(encoding="utf-8").splitlines() if line.strip())
+    fingerprint = dataset_fingerprint(csv_path)
+    n_samples = int(fingerprint.get("samples", 0))
     print("[remote] dataset sample count:", n_samples)
 
     configs = create_phase_configs(n_samples)
@@ -1303,50 +1563,74 @@ def remote_train(args: argparse.Namespace) -> None:
     for name in phases:
         if name not in configs:
             raise Fail(f"unknown training phase: {name}")
+    resolved = {name: override_applied(configs[name], args) for name in phases}
 
     state: dict = {
-        "version": 1,
+        "version": 2,
         "voice": args.voice_name,
         "publish": args.publish,
         "phases": phases,
         "phase_index": 0,
         "completed": [],
         "phase": phases[0],
+        "phase_epochs_done": 0,
+        "phase_max_epochs": resolved[phases[0]]["MAX_EPOCHS"],
+        "phase_configs": resolved,
+        "dataset": fingerprint,
     }
     init_ckpt = Path(args.init_ckpt) if args.init_ckpt else None
     if init_ckpt is not None and not init_ckpt.exists():
         print(f"[remote] init checkpoint {init_ckpt} is not present on this VM")
         init_ckpt = None
     resumed = False
-    if args.resume_state and Path(args.resume_state).exists():
-        try:
-            prev = json.loads(Path(args.resume_state).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            print(f"[remote] unreadable resume state ({e}) — starting the plan fresh")
-            prev = None
-        if isinstance(prev, dict):
-            same_run = (
-                prev.get("voice") == args.voice_name
-                and prev.get("phases") == phases
-                and prev.get("publish") == args.publish
-            )
-            if same_run and not prev.get("done"):
-                state = {**state, **prev}
-                state["completed"] = [p for p in state.get("completed", []) if p in phases]
-                state["done"] = False
-                resumed = True
-                if set(phases) <= set(state["completed"]):
-                    print("[remote] resuming — all phases complete; publishing the saved checkpoint")
-                else:
-                    next_phase = next((p for p in phases if p not in state["completed"]), "?")
-                    print(f"[remote] resuming — completed phases: {state['completed']}, "
-                          f"next: {next_phase}")
-            elif same_run and prev.get("done"):
-                # A finished round's state can only mean the round is being
-                # re-trained (the deliverable was deleted) — never skip training.
-                print("[remote] resume state is from a finished round — starting the plan fresh")
+    resume_path = Path(args.resume_state) if args.resume_state else None
+    if resume_path is not None and resume_path.exists():
+        prev = read_json(resume_path)
+        if not prev:
+            print("[remote] unreadable resume state — starting the plan fresh")
+        same_run = (
+            prev.get("voice") == args.voice_name
+            and prev.get("phases") == phases
+            and prev.get("publish") == args.publish
+        )
+        if same_run and not prev.get("done"):
+            prev_dataset = prev.get("dataset") or {}
+            if prev_dataset and fingerprint and prev_dataset != fingerprint \
+                    and not args.force_resume:
+                raise Fail(
+                    "the saved resume state was trained on a different dataset "
+                    f"(saved: {prev_dataset.get('samples', '?')} samples, "
+                    f"now: {n_samples}) — pass --force-resume to continue anyway, "
+                    "or delete the -latest files / use --init to start over")
+            state = {**state, **prev}
+            state["version"] = 2
+            state["completed"] = [p for p in state.get("completed", []) if p in phases]
+            state["done"] = False
+            state["dataset"] = fingerprint or prev_dataset
+            # The plan is pinned when the round starts: later CLI overrides
+            # must not silently change the budget of an in-progress phase.
+            stored = prev.get("phase_configs") or {}
+            merged = {name: stored.get(name, resolved[name]) for name in phases}
+            changed = [n for n in phases if n not in state["completed"]
+                       and n in stored
+                       and stored[n].get("MAX_EPOCHS") != resolved[n].get("MAX_EPOCHS")]
+            if changed:
+                print(f"[remote] note: keeping the saved budget for {', '.join(changed)} "
+                      f"(current flags would change MAX_EPOCHS; pass --init to restart)")
+            state["phase_configs"] = merged
+            resumed = True
+            if set(phases) <= set(state["completed"]):
+                print("[remote] resuming — all phases complete; publishing the saved checkpoint")
             else:
-                print("[remote] resume state does not match this run — starting the plan fresh")
+                next_phase = next((p for p in phases if p not in state["completed"]), "?")
+                print(f"[remote] resuming — completed phases: {state['completed']}, "
+                      f"next: {next_phase}")
+        elif same_run and prev.get("done"):
+            # A finished round's state can only mean the round is being
+            # re-trained (the deliverable was deleted) — never skip training.
+            print("[remote] resume state is from a finished round — starting the plan fresh")
+        else:
+            print("[remote] resume state does not match this run — starting the plan fresh")
 
     pl_version = _get_pl_version()
     write_state(out_dir, state)
@@ -1375,39 +1659,78 @@ def remote_train(args: argparse.Namespace) -> None:
             print(f"[remote] continuing from crash-resume checkpoint: {init_ckpt}")
         return init_ckpt
 
-    phase_ckpt: Path | None = (
-        resume_phase_ckpt() if resumed and state.get("completed") else init_ckpt
-    )
-    for idx, phase_name in enumerate(phases):
-        if phase_name in state.get("completed", []):
-            print(f"\n=== Skipping completed phase: {phase_name} ===")
-            continue
-        cfg = override_applied(configs[phase_name], args)
-        print(f"\n=== Starting training phase: {phase_name} ===")
-        print("MAX_EPOCHS =", cfg.get("MAX_EPOCHS"), "· BATCH_SIZE =", cfg.get("BATCH_SIZE"),
+    phase_ckpt: Path | None = resume_phase_ckpt() if resumed else init_ckpt
+    chunk = max(0, int(args.epoch_chunk or 0))
+    cur = next((p for p in phases if p not in state.get("completed", [])), None)
+    while cur is not None:
+        idx = phases.index(cur)
+        cfg = dict(state["phase_configs"].get(cur) or resolved[cur])
+        total = int(state.get("phase_max_epochs") or cfg["MAX_EPOCHS"]) \
+            if state.get("phase") == cur else int(cfg["MAX_EPOCHS"])
+        done = int(state.get("phase_epochs_done") or 0) if state.get("phase") == cur else 0
+        ck_phase, ck_epoch = state.get("checkpoint_phase"), state.get("checkpoint_epoch")
+        if ck_phase == cur and ck_epoch is not None:
+            # the synced snapshot can be ahead of the last chunk bookkeeping
+            done = max(done, int(ck_epoch) + 1)
+        done = min(max(done, 0), total)
+        remaining = total - done
+        print(f"\n=== Training phase: {cur} ===")
+        print("MAX_EPOCHS =", total, "· BATCH_SIZE =", cfg.get("BATCH_SIZE"),
               "· LEARNING_RATE =", cfg.get("LEARNING_RATE"), "· LEARNING_RATE_D =", cfg.get("LEARNING_RATE_D"),
               "· LR_DECAY =", cfg.get("LR_DECAY"), "· LR_DECAY_D =", cfg.get("LR_DECAY_D"))
-        state.update(phase=phase_name, phase_index=idx)
-        write_state(out_dir, state)
         phase_t0 = time.time()
-        run_training_phase(phase_name, cfg, args, phase_ckpt, pl_version, state, out_dir)
-
-        # Phase chaining: the next phase continues from this phase's newest
-        # checkpoint (the notebook chained through the Drive 'latest' copy).
-        phase_ckpt = find_newest_ckpt([
-            data_root / "tts_output", data_root,
-            Path(f"{REMOTE_PIPER}/lightning_logs"), Path(REMOTE_PIPER),
-            Path("/tmp"), Path("/content"),
-        ], name="last.ckpt")
-        if phase_ckpt is None:
-            raise Fail(f"phase {phase_name} produced no checkpoint")
-        state.setdefault("completed", []).append(phase_name)
-        state["last_ckpt"] = str(phase_ckpt)
-        write_state(out_dir, state)
-        print(f"[remote] phase {phase_name} finished in {fmt_duration(time.time() - phase_t0)}"
-              f" — checkpoint: {phase_ckpt}")
-        if args.one_phase and not set(phases) <= set(state.get("completed", [])):
-            print(f"[remote] --one-phase: {phase_name} done — handing control back")
+        if remaining <= 0:
+            # The phase trained to its budget but the bookkeeping was lost.
+            print(f"[remote] {cur} is already complete ({done}/{total})")
+        else:
+            this_call = min(chunk, remaining) if chunk > 0 else remaining
+            print(f"[remote] {cur}: {done + this_call}/{total} epochs this call")
+            state_update(out_dir, state, phase=cur, phase_index=idx,
+                         phase_epochs_done=done, phase_max_epochs=total)
+            run_training_phase(cur, {**cfg, "MAX_EPOCHS": this_call}, args, phase_ckpt,
+                               pl_version, state, out_dir,
+                               epoch_offset=done, epoch_total=total)
+            phase_ckpt = find_newest_ckpt([
+                data_root / "tts_output", data_root,
+                Path(f"{REMOTE_PIPER}/lightning_logs"), Path(REMOTE_PIPER),
+                Path("/tmp"), Path("/content"),
+            ], name="last.ckpt")
+            if phase_ckpt is None:
+                raise Fail(f"phase {cur} produced no checkpoint")
+            done += this_call
+        finished = done >= total
+        changes: dict = dict(phase_epochs_done=done)
+        if phase_ckpt is not None:
+            changes["last_ckpt"] = str(phase_ckpt)
+        if finished:
+            changes["completed"] = [*state.get("completed", []), cur]
+        state_update(out_dir, state, **changes)
+        print(f"[remote] phase {cur} at {done}/{total} epochs"
+              + (f" in {fmt_duration(time.time() - phase_t0)}" if remaining > 0 else "")
+              + f" — checkpoint: {phase_ckpt}")
+        # Early stopping is evaluated at chunk boundaries: the best val_loss
+        # and the patience counter live in the state, so they survive chunks.
+        if not finished and args.early_stop:
+            same_early = state.get("early_phase") == cur
+            best = state.get("early_best") if same_early else None
+            bad = int(state.get("early_bad") or 0) if same_early else 0
+            for val in epoch_val_losses(Path(REMOTE_ROOT) / "train.log", cur):
+                if best is None or val < float(best) - 1e-6:
+                    best, bad = val, 0
+                else:
+                    bad += 1
+            state_update(out_dir, state, early_phase=cur, early_best=best, early_bad=bad)
+            if bad >= args.early_stop:
+                print(f"[remote] early stop: val_loss did not improve for {bad} epochs")
+                state_update(out_dir, state,
+                             completed=[*state.get("completed", []), cur])
+        # Each chunk leaves a full ~1.7 GB version dir behind; keep the newest
+        # two (the current one and a fallback) so disk use stays bounded.
+        prune_old_versions(data_root / "tts_output")
+        cur = next((p for p in phases if p not in state.get("completed", [])), None)
+        if cur is not None and (chunk > 0 or args.one_phase):
+            print(f"[remote] chunk boundary at {done}/{total} epochs — "
+                  f"handing control back to the local side")
             return
 
     # ── Publish the final checkpoint under its round name (notebook cell 12) ─
@@ -1429,8 +1752,7 @@ def remote_train(args: argparse.Namespace) -> None:
     staging = out_dir / f".publish.{args.publish}.part"
     shutil.copy2(str(final), str(staging))
     os.replace(staging, publish)
-    state.update(done=True, final=str(final))
-    write_state(out_dir, state)
+    state_update(out_dir, state, done=True, final=str(final))
     print("[remote] training round finished —", publish)
 
 
@@ -1470,10 +1792,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-workers", type=int, help=f"DataLoader workers (default {NB_NUM_WORKERS})")
     p.add_argument("--sample-rate", type=int, help=f"model sample rate (default {NB_SAMPLE_RATE})")
     p.add_argument("--early-stop", type=int, metavar="PATIENCE",
-                   help="stop after PATIENCE epochs without val_loss improvement (default: off)")
+                   help="stop a phase after PATIENCE epochs without val_loss improvement "
+                        "(evaluated at chunk boundaries)")
     p.add_argument("--ckpt-sync", type=int, metavar="SECS",
                    help="checkpoint sync poll interval on the VM (default 300)")
     p.add_argument("--no-ckpt-sync", action="store_true", help="disable the mid-run checkpoint sync")
+    p.add_argument("--epoch-chunk", type=int, default=DEFAULT_EPOCH_CHUNK, metavar="N",
+                   help=f"epochs per blocking SSH call (default {DEFAULT_EPOCH_CHUNK}; 0 = whole phase). "
+                        "Shorter calls keep the local checkpoint/state fresh and bound crash losses.")
+    p.add_argument("--auto-recover", action="store_true", default=True,
+                   help="re-provision and continue automatically when the Colab runtime is lost (default)")
+    p.add_argument("--disable-auto-recover", action="store_false", dest="auto_recover",
+                   help="fail instead of recovering when the Colab runtime is lost")
+    p.add_argument("--force-resume", action="store_true",
+                   help="resume even when the saved state was trained on a different dataset")
     p.add_argument("--gpu", default="T4", help=f"Colab GPU type ({'|'.join(COLAB_GPUS)}, default T4)")
     p.add_argument("--keep", action="store_true", help="leave the session warm after the run")
     p.add_argument("--session", help="override the Colab session name (default piper-<lang>)")

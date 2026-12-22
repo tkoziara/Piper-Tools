@@ -90,6 +90,14 @@ Run options (passed to Training.py — see: python3 Training.py --help):
                   hyperparameters from create_phase_configs)
   --max-epochs N  and the other training knobs (--batch-size, --learning-rate,
                   --early-stop PATIENCE, ...) — explicit flags beat the presets
+  --epoch-chunk N epochs per blocking SSH call (default 10; 0 = whole phase).
+                  Shorter calls keep the local checkpoint/state fresh, so a
+                  crash loses at most N epochs.
+  --disable-auto-recover
+                  fail instead of re-provisioning when the Colab runtime is
+                  lost mid-run (auto-recovery is on by default)
+  --force-resume  resume even when the saved state was trained on a different
+                  dataset
   --gpu X         GPU type (default: $GPU)
   --keep          leave the session warm after the run
   --dry-run       print the derived plan and exit
@@ -185,8 +193,12 @@ try:
     done = s.get("completed", [])
     phases = s.get("phases", [])
     rem = [p for p in phases if p not in done]
+    at = ""
+    if s.get("phase_epochs_done"):
+        at = (f" (interrupted in {s.get('phase')}: "
+              f"{s['phase_epochs_done']}/{s.get('phase_max_epochs', '?')} epochs)")
     print(f"completed: {', '.join(done) if done else 'none'}; "
-          f"remaining: {', '.join(rem) if rem else 'none'}")
+          f"remaining: {', '.join(rem) if rem else 'none'}{at}")
 except Exception:
     pass
 PY

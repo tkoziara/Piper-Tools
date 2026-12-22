@@ -73,6 +73,18 @@ tested (it is not a converged model) with:
 ./colab.sh export-latest --lang pl
 ```
 
+## Crash recovery for Colab rounds
+
+`./colab.sh` trains each phase in chunks (`--epoch-chunk`, default 10 epochs)
+and mirrors the running checkpoint plus `tomek_<lang>-latest.state.json` home
+after every chunk. If the Colab runtime dies mid-round, re-running the same
+command resumes from that mirror; with auto-recovery on (the default) the same
+run re-provisions a replacement runtime and continues by itself. The state
+records the completed phases, the current phase's epoch count, the resolved
+phase budgets and a dataset fingerprint, so a resume is refused (or needs
+`--force-resume`) when the deck changed underneath it. `--disable-auto-recover`
+restores fail-fast behavior, and `--keep` leaves the session up after the run.
+
 ## Targeted checkpoint selection
 
 When training without a local checkpoint, `train.py` can auto-fetch a base

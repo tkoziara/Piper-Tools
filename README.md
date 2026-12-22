@@ -133,6 +133,12 @@ Semantics, in order:
   testing; `./colab.sh` prints those exact commands as its final message, or
   run `./colab.sh export-latest --lang <lang>` directly. A partial checkpoint is
   not a substitute for the fully converged round output.
+- **Chunked, self-healing runs**: a phase trains in `--epoch-chunk` calls
+  (default 10 epochs) and the checkpoint + state are mirrored home after every
+  call, so a crash loses at most one chunk. If the Colab runtime disappears, the
+  round re-provisions a replacement and continues from the local mirror
+  (`--disable-auto-recover` turns that off). `--force-resume` bypasses the
+  dataset-consistency check when resuming deliberately on a changed deck.
 - **Start point**: `--init zero|N|PATH` (default `zero` = generic
   `tomek_<lang>_zero.ckpt`), while the output number is always max n + 1.
 - **Hyperparameters** come from `create_phase_configs(sample count)` per phase;
