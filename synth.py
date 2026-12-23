@@ -228,7 +228,27 @@ def list_voices(voice_index):
             print(f"  {lang}: {name}")
 
 
-def synth(voice_name: str, text: str, outpath: Path, voices_dir: Path):
+DEFAULT_NOISE_SCALE = 0.667
+DEFAULT_LENGTH_SCALE = 1.0
+DEFAULT_NOISE_W = 0.8
+
+
+def scale_flags(noise_scale: float | None = None, length_scale: float | None = None,
+                noise_w: float | None = None) -> list[str]:
+    """piper CLI overrides for the VITS inference scales (omitted when None)."""
+    flags: list[str] = []
+    if noise_scale is not None:
+        flags += ["--noise-scale", str(noise_scale)]
+    if length_scale is not None:
+        flags += ["--length-scale", str(length_scale)]
+    if noise_w is not None:
+        flags += ["--noise-w", str(noise_w)]
+    return flags
+
+
+def synth(voice_name: str, text: str, outpath: Path, voices_dir: Path,
+          noise_scale: float | None = None, length_scale: float | None = None,
+          noise_w: float | None = None):
     cmd = [
         sys.executable,
         "-m",
@@ -239,6 +259,7 @@ def synth(voice_name: str, text: str, outpath: Path, voices_dir: Path):
         str(voices_dir),
         "-f",
         str(outpath),
+        *scale_flags(noise_scale, length_scale, noise_w),
         "--",
         text,
     ]
@@ -268,9 +289,14 @@ def synth(voice_name: str, text: str, outpath: Path, voices_dir: Path):
             stderr=completed.stderr,
         )
 
-def synth_checkpoint(checkpoint: Path, text: str, out_file: Path, espeak_voice: str = "en-us") -> None:
+def synth_checkpoint(checkpoint: Path, text: str, out_file: Path, espeak_voice: str = "en-us",
+                     noise_scale: float | None = None, length_scale: float | None = None,
+                     noise_scale_w: float | None = None) -> None:
     checkpoint = checkpoint.resolve()
     out_file = out_file.resolve()
+    noise_scale = DEFAULT_NOISE_SCALE if noise_scale is None else noise_scale
+    length_scale = DEFAULT_LENGTH_SCALE if length_scale is None else length_scale
+    noise_scale_w = DEFAULT_NOISE_W if noise_scale_w is None else noise_scale_w
 
     import torch
     from piper.phoneme_ids import phonemes_to_ids
@@ -299,7 +325,8 @@ def synth_checkpoint(checkpoint: Path, text: str, out_file: Path, espeak_voice: 
         text_tensor = torch.LongTensor(ids).unsqueeze(0)
         text_lengths = torch.LongTensor([text_tensor.size(1)])
 
-        scales = torch.FloatTensor([0.667, 1.0, 0.8])
+        print(f"Inference scales: noise_scale={noise_scale} · length_scale={length_scale} "
+              f"· noise_w={noise_scale_w}")
 
         sid = None
         try:
@@ -314,9 +341,9 @@ def synth_checkpoint(checkpoint: Path, text: str, out_file: Path, espeak_voice: 
             text_tensor,
             text_lengths,
             sid=sid,
-            noise_scale=scales[0],
-            length_scale=scales[1],
-            noise_scale_w=scales[2],
+            noise_scale=noise_scale,
+            length_scale=length_scale,
+            noise_scale_w=noise_scale_w,
         )
 
     out_audio = out_audio.squeeze().cpu().numpy()
@@ -370,6 +397,14 @@ def main():
     parser.add_argument("--play", action="store_true",
                         help="Play the output WAV instead of (or in addition to) writing a file."
                              "Requires `aplay`/`paplay`/`ffplay` on PATH.")
+    parser.add_argument("--noise-scale", type=float, default=None,
+                        help=f"VITS generator noise (default: {DEFAULT_NOISE_SCALE} for --ckpt, "
+                             "the model JSON value for --model/--voice). Lower = smoother.")
+    parser.add_argument("--noise-w", "--noise-w-scale", dest="noise_w", type=float, default=None,
+                        help=f"Duration/width noise (default: {DEFAULT_NOISE_W} for --ckpt, "
+                             "the model JSON value for --model/--voice). Lower = less wobble.")
+    parser.add_argument("--length-scale", type=float, default=None,
+                        help=f"Speaking rate (default: {DEFAULT_LENGTH_SCALE}; >1 is slower).")
     args = parser.parse_args()
 
     voice_index = None
@@ -425,7 +460,10 @@ def main():
                 shutil.copy2(str(json_conf), str(tmp / json_conf.name))
             model_dir = tmp
         model_name = model_file.stem
-        cmd = [sys.executable, "-m", "piper", "-m", model_name, "--data-dir", str(model_dir), "-f", str(outpath), "--", text]
+        cmd = [sys.executable, "-m", "piper", "-m", model_name, "--data-dir", str(model_dir),
+               "-f", str(outpath),
+               *scale_flags(args.noise_scale, args.length_scale, args.noise_w),
+               "--", text]
         print("Running:", " ".join(cmd))
         subprocess.run(cmd, check=True)
         print("Done.")
@@ -451,7 +489,9 @@ def main():
         else:
             text = args.text
         espeak_voice = "pl" if "pl" in str(ckpt_path).lower() else "en-us"
-        synth_checkpoint(ckpt_path, text, outpath, espeak_voice=espeak_voice)
+        synth_checkpoint(ckpt_path, text, outpath, espeak_voice=espeak_voice,
+                         noise_scale=args.noise_scale, length_scale=args.length_scale,
+                         noise_scale_w=args.noise_w)
         if args.play:
             play_file(outpath)
         return
@@ -488,7 +528,8 @@ def main():
         outpath = ROOT / f"out_{lang}.wav"
 
     print(f"Synthesizing {lang} using voice '{voice}' to {outpath}...")
-    synth(voice, text, outpath, args.voices_dir)
+    synth(voice, text, outpath, args.voices_dir,
+          noise_scale=args.noise_scale, length_scale=args.length_scale, noise_w=args.noise_w)
     print("Done.")
     if args.play:
         play_file(outpath)
