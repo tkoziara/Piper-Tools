@@ -358,9 +358,13 @@ def synth_checkpoint(checkpoint: Path, text: str, out_file: Path, espeak_voice: 
         hparams_obj = getattr(model.model_g, 'hparams', None) or getattr(model, 'hparams', None)
         if hparams_obj is not None:
             try:
-                sample_rate = int(getattr(hparams_obj, 'sample_rate', hparams_obj.get('sample_rate', SAMPLE_RATE)))
+                sr = getattr(hparams_obj, 'sample_rate', None)
+                if sr is None and hasattr(hparams_obj, 'get'):
+                    sr = hparams_obj.get('sample_rate')
+                if sr is not None:
+                    sample_rate = int(sr)
             except Exception:
-                sample_rate = SAMPLE_RATE
+                pass
 
     with wave.open(str(out_file), 'wb') as wav_file:
         wav_file.setnchannels(1)
