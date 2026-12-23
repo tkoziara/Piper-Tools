@@ -1065,7 +1065,12 @@ def run_phase_call(remote: "Remote", train_cmd: str) -> int:
         f"  sleep 3\n"
         f"done\n"
         f"emit\n"
-        f"exit $(cat {shq(r)}/train.exit 2>/dev/null || echo 1)"
+        # Consume the token: its presence must always mean an unread trainer
+        # result, never a stale one from the previous chunk (a retry would
+        # otherwise return the old exit code and skip the next chunk).
+        f"code=$(cat {shq(r)}/train.exit 2>/dev/null || echo 1)\n"
+        f"rm -f {shq(r)}/train.exit\n"
+        f"exit $code"
     )
     # The bridge occasionally drops long-held calls (Broken pipe) — the
     # trainer keeps running, so re-attach and keep waiting instead of failing.
